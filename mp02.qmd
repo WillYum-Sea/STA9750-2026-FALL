@@ -2,6 +2,11 @@
 title: Environmentally Responsible US Transit Systems
 format:
   html:
+    grid:
+      sidebar-width: 400px
+      body-width: 2400px
+      margin-width: 250px
+      gutter-width: 2em
     toc: true
     code-tools:
       toggle: true

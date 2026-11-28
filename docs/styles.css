@@ -1,4 +1,19 @@
 /* Fill the entire screen */
+#quarto-document-content {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+main.content {
+  max-width: none !important;
+}
+
+.page-columns {
+  max-width: none !important;
+}
+.content {
+  max-width: none !important;
+}
 
 html,body {
 min-height: 100vh;
@@ -16,7 +31,7 @@ min-height: 100vh;
 }
 
 #quarto-content {
-  width: 95%;
+  width: 100%;
   max-width: none;
 }
 #quarto-sidebar {
@@ -108,7 +123,7 @@ color: #2e1065;
   text-align: justify;
 }
 #TOC {
-  font-size: 2.5rem;
+  font-size: 1rem;
 }
 
 #TOC .toc-title {
@@ -120,3 +135,69 @@ color: #2e1065;
   margin-bottom: 0.3rem;
 }
 
+/* Force article area to use available width */
+#quarto-document-content {
+    max-width: none !important;
+    width: 100% !important;
+}
+
+/* Override Quarto website content width */
+main.content {
+    max-width: none !important;
+    width: 100% !important;
+}
+
+/* Expand the page grid */
+.page-columns {
+    max-width: none !important;
+}
+
+.content {
+    max-width: none !important;
+}
+
+.cell,
+.cell-output,
+.cell-code,
+pre.sourceCode {
+    max-width: none !important;
+    width: 100% !important;
+}
+
+
+/* Remove Quarto's article width restriction */
+main.content {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+/* Expand the document content */
+.page-columns {
+  max-width: none !important;
+}
+
+.page-layout-full {
+  max-width: none !important;
+}
+
+body .content {
+  max-width: none !important;
+}
+
+
+#quarto-document-content {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+.content {
+  max-width: 3000px !important;
+}
+
+main.content {
+  max-width: none !important;
+  width: 100% !important;
+}
+.page-columns {
+  max-width: 3000px !important;
+}

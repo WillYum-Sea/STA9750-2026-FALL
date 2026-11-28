@@ -1,5 +1,1522 @@
 ---
-title: "mp03 Placeholder"
-format: html
+title: Where my people at?
+format:
+  html:
+    grid:
+      sidebar-width: 400px
+      body-width: 2400px
+      margin-width: 250px
+      gutter-width: 2em
+    toc: true
+    code-tools:
+      toggle: true
+      source: repo
+      caption: "Want to see the code or repository?"
+    
 ---
 
+Context:
+Welcome to Mini-Project #03! In this mini-project, we will explore patterns of population density within the United States, with an eye towards identifying pockets of high density1 within the US and important ethnic enclaves. You are a freelance travel writer who has been hired to write an entry for a new travel publication, Welcomed by the New Colossus: An Atlas of American Communities. Specifically, the editors have asked you to write a two part story about a demographic group of interest to you: they have given you full discretion to pick the topic, but they want you to discuss both where that ethnic group lives in NYC and where they have concentrated in the broader USA.
+
+Your analysis will principally rely on data from the American Community Survey (ACS), the long-running premier national survey conducted by the US Census Bureau. Unlike the decadal census, which occurs once every ten years, the ACS is constantly collecting new data, giving a up-to-date picture of the American public. ACS data is released across a range of granularities, from national averages to small census-block level estimates. High-level estimates, e.g., those for the country as a whole or individual states, are published on a year-by-year basis, in a data product often called “ACS-1” since they are derived from samples taken in a one-year window. In order to preserve respondent privacy and ensure statistical reliability at finer scales, ACS estimates for smaller regions are published based on a rolling five-year window: these estimates are known as “ACS-5”.2 Larger regions are also available from ACS-5 to avoid alignment issues, but these are a bit less useful to us.
+
+We will combine ACS estimates with data on NYC’s built environment, available to us via PLUTO (Primary Land Use Tax Output), NYC’s primary database of buildings. By giving us additional information about the number of residential units and the total residential square footage within each census block, this will allow us to better understand how population density and demographic concentration relate to residential density in NYC.
+
+```{r dependencies}
+#| code-fold: TRUE
+#| results: hide
+
+library(tidyverse)
+library(stringr)
+library(httr2)
+library(rvest)
+library(dplyr)
+library(gt)
+library(ggplot2)
+library(tidycensus)
+library(sf)
+library(httr2)
+library(purrr)
+library(scales)
+
+```
+
+
+```{r acs-data-CBSA-population}
+cbsa_dom <- get_acs(
+  geography = "cbsa",
+  variables = c(
+    total_pop = "B01003_001",
+    albanian = "B04006_003"
+  ),
+  survey = "acs5",
+  year = 2024
+)
+cbsa_dom
+
+```
+
+
+```{r acs-data-NYC-tract-population}
+
+# Cache downloaded Census shapefiles for future use
+options(tigris_use_cache = TRUE)
+
+# Download tract-level ACS-5 estimates with geometry
+albanian_tracts <- get_acs(
+  geography = "tract",
+  state= "NY",
+   county = c(
+    "Bronx",
+    "Kings",
+    "New York",
+    "Queens",
+    "Richmond"
+  ),
+  variables = c(
+    total_pop = "B01003_001",
+    albanian = "B04006_003"
+  ),
+  year = 2024,
+  survey = "acs5",
+  geometry = TRUE,
+  cache_table = TRUE
+)
+
+# Reshape to one row per tract
+albanian_tracts_wide <- albanian_tracts |>
+  select(GEOID, NAME, variable, estimate, geometry) |>
+  pivot_wider(
+    names_from = variable,
+    values_from = estimate
+  ) |>
+  mutate(
+    pct_albanian =   albanian / total_pop
+  )
+
+albanian_tracts_wide
+
+
+```
+
+
+```{r file-download}
+
+load_nyc_nta <- function() {
+  
+  if (!dir.exists("data/mp03")) {
+    dir.create("data/mp03", recursive = TRUE)
+  }
+ 
+    dir_name <- fs::path("data", "mp03")
+    file_name <- fs::path(dir_name)
+    
+    fs::dir_create(dir_name, recurse=TRUE)
+   
+  nta_url <- "https://s-media.nyc.gov/agencies/dcp/assets/files/zip/data-tools/bytes/neighborhood-tabulation-areas/nynta2020_26d.zip"
+  
+  zip_file <- "data/mp03/nynta.zip"
+
+  extract_dir <- "data/mp03/nynta"
+  
+  if (!file.exists(zip_file)) {
+    
+    response <- request(nta_url) |>
+
+      req_headers(
+        `User-Agent` =
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+      ) |>
+
+      req_retry(
+        max_tries = 4
+      ) |>
+
+    req_perform(path = zip_file)
+
+    resp_check_status(response)
+    
+    writeBin(
+      resp_body_raw(response),
+      zip_file
+      )
+
+  }
+    
+    if (!dir.exists(extract_dir)) {
+      
+      dir.create(
+        extract_dir,
+        recursive = TRUE
+      )
+      
+      unzip(
+        zipfile = zip_file,
+        exdir = extract_dir
+      )
+    }    
+     
+  shp_file <- list.files(
+        path = extract_dir,
+        pattern = "\\.shp$",
+        full.names = TRUE,
+        recursive = TRUE
+      )
+     
+     if(length(shp_file) == 0){
+  stop("No shapefile (.shp) found after extraction.")
+       
+     }
+     
+     nta_sf <- st_read(
+      shp_file,
+      quiet = TRUE
+  )
+     
+     nta_sf <- nta_sf |>
+      select(
+        NTAName,
+        NTA2020,
+        BoroName,
+        geometry
+      )
+     
+     return(nta_sf)
+
+}
+    
+load_nyc_nta()
+
+```
+
+```{r aggregate-datasets}
+
+#save the downloaded nta data as a variable
+nta_sf <- st_read(
+  "data/mp03/nynta/nynta2020_26d/nynta2020.shp",
+  quiet = TRUE
+)
+
+#Match coordinate reference systems
+albanian_tracts_wide <- st_transform(
+  albanian_tracts_wide,
+  st_crs(nta_sf)
+)
+
+#spatial join the datasets
+nta_tracts <- st_join(
+  nta_sf,
+  albanian_tracts_wide,
+  join = st_intersects,
+  largest = TRUE
+)
+
+
+nta_demo <- nta_tracts |>
+  group_by(NTA2020, NTAName, BoroName) |>
+  summarize(
+    total_pop = sum(total_pop, na.rm = TRUE),
+    albanian = sum(albanian, na.rm = TRUE)
+  ) |>
+  mutate(
+    pct_albanian = albanian / total_pop * 100
+  )
+
+
+
+
+```
+
+
+```{r PLUTO-download}
+
+load_pluto <- function() {
+
+  options(timeout = 300)
+  
+  start_time = Sys.time()
+  
+  if (!dir.exists("data/mp03")) {
+    dir.create(
+      "data/mp03",
+      recursive = TRUE
+    )
+  }
+
+  cache_file <- "data/mp03/pluto.csv"
+  
+    if (file.exists(cache_file)) {
+
+    message("Reading cached PLUTO data.")
+
+    return(
+      read_csv(
+        cache_file,
+        show_col_types = FALSE
+      )
+    )
+  }
+  
+
+  #Define API endpoint
+
+
+  base_url <-
+    "https://data.cityofnewyork.us/resource/64uk-42ks.csv"
+  
+
+  #Define pagination settings
+
+  page_size <- 50000
+
+  offset <- 0
+
+  all_pages <- list()
+
+  page_number <- 1
+
+  requested_cols <- c(
+    "bbl",
+    "borough",
+    "block",
+    "lot",
+    "bct2020",
+    "latitude",
+    "longitude",
+    "landuse",
+    "unitsres",
+    "unitstotal",
+    "resarea",
+    "officearea",
+    "comarea",
+    "numfloors"
+  )
+
+  requested_cols <- paste(
+    requested_cols,
+    collapse = ","
+  )
+  
+  #Download pages until empty
+
+  repeat {
+
+    message(
+      paste(
+        "Downloading page",
+        as.integer(page_number)
+      )
+    )
+
+    page <- read_csv(
+      paste0(
+        base_url,
+        "?$select=",
+        requested_cols,
+        "&$limit=",
+        as.integer(page_size),
+        "&$offset=",
+        as.integer(offset)
+      ),
+      show_col_types = FALSE
+    )
+    
+    url <- paste0(
+      base_url,
+      "?$select=",
+      requested_cols,
+      "&$limit=",
+      as.integer(page_size),
+      "&$offset=",
+      as.integer(offset)
+    )
+
+    cat("\n")
+    cat("Downloading page", page_number, "\n")
+    cat(url, "\n")
+    
+    page <- read_csv(
+      url,
+      show_col_types = FALSE
+    )
+
+    cat(
+     "Rows returned:",
+      nrow(page),
+      "\n"
+    )
+
+    #Stop when no more records exist
+
+    if (nrow(page) == 0) {
+      break
+    }
+
+    all_pages[[page_number]] <- page
+
+    offset <- offset + page_size
+
+    page_number <- page_number + 1
+    
+
+    #Responsible API use -- this should make the download ~21.5 minutes ##will try to optimize later, probably with page size
+
+    Sys.sleep(0.25)
+
+  }
+  
+
+  #Combine all pages
+
+  length(all_pages)
+  pluto <- bind_rows(all_pages)
+  
+
+  #Save combined dataset
+
+  write_csv(
+    pluto,
+    cache_file
+  )
+  
+  end_time <- Sys.time()
+
+  runtime <- round(
+    as.numeric(
+      difftime(
+        end_time,
+        start_time,
+        units = "secs"
+      )
+    ),
+    2
+  )
+  message(
+  paste(
+      "PLUTO data downloaded and cached.",
+      "Rows:",
+      nrow(pluto),
+      "| Runtime:",
+      runtime,
+      "seconds."
+    )
+  )
+  
+  return(pluto)
+
+}
+
+load_pluto()
+
+#correct download should result in 858312 as of 11/27/2026
+nrow(read.csv("data/mp03/pluto.csv"))
+
+```
+
+
+```{r pluto-to-geoid}
+pluto_to_geoid <- function(bct2020){
+
+  borough_code <- substr(
+    as.character(bct2020),
+    1,
+    1
+  )
+
+  tract_code <- substr(
+    as.character(bct2020),
+    2,
+    7
+  )
+
+  county_fips <- case_when(
+    borough_code == "1" ~ "061",
+    borough_code == "2" ~ "005",
+    borough_code == "3" ~ "047",
+    borough_code == "4" ~ "081",
+    borough_code == "5" ~ "085"
+  )
+
+  paste0(
+    "36",
+    county_fips,
+    tract_code
+  )
+
+}
+```
+
+```{r office-space}
+
+#read into cached PLUTO file
+pluto <- read_csv(
+  "data/mp03/pluto.csv",
+  show_col_types = FALSE
+)
+
+office_by_tract <- read_csv(
+  "data/mp03/pluto.csv",
+  col_select = c(
+    bct2020,
+    officearea
+  ),
+  show_col_types = FALSE
+) |>
+  group_by(bct2020) |>
+  summarize(
+    total_office_area = sum(
+      officearea,
+      na.rm = TRUE
+    )
+  ) |>
+  arrange(
+    desc(total_office_area)
+  )
+
+#Visualize result
+top_office_tract_id <- office_by_tract |>
+  slice(1) |>
+  pull(bct2020) |>
+  as.character()
+
+albanian_tracts_wide |>
+  filter(GEOID == top_office_tract_id)
+
+#we need to append '3606' to the front of the GEOID for a match between both datasets
+top_office_tract_geom <- albanian_tracts_wide |>
+  filter(GEOID == pluto_to_geoid(top_office_tract_id))
+
+ggplot() +
+  geom_sf(
+    data = albanian_tracts_wide,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = top_office_tract_geom,
+    fill = "red",
+    color = "black",
+    linewidth = 0.8
+  ) +
+   coord_sf(
+    xlim = st_bbox(top_office_tract_geom)[c("xmin", "xmax")] + c(-25000, 25000),
+    ylim = st_bbox(top_office_tract_geom)[c("ymin", "ymax")] + c(-25000, 25000)
+  ) +
+  labs(
+    title = "NYC Census Tract with the Most Office Floor Area"
+  ) +
+  theme_minimal()
+
+
+```
+
+```{r residential-units}
+
+units_by_tract <- read_csv(
+  "data/mp03/pluto.csv",
+  col_select = c(
+    bct2020,
+    unitsres
+  ),
+  show_col_types = FALSE
+) |>
+  group_by(bct2020) |>
+  summarize(
+    total_units = sum(
+      unitsres,
+      na.rm = TRUE
+    )
+  ) |>
+  arrange(
+    desc(total_units)
+  )
+
+top_unit_tract <- units_by_tract |>
+  slice(1)
+
+top_unit_geoid <- units_by_tract |>
+  slice(1) |>
+  pull(bct2020) |>
+  pluto_to_geoid()
+
+top_unit_tract_geom <- albanian_tracts_wide |>
+  filter(GEOID == top_unit_geoid)
+
+ggplot() +
+  geom_sf(
+    data = albanian_tracts_wide,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = top_unit_tract_geom,
+    fill = "red",
+    color = "black",
+    linewidth = 0.8
+  ) +
+  coord_sf(
+    xlim = st_bbox(top_unit_tract_geom)[c("xmin", "xmax")] + c(-25000, 25000),
+    ylim = st_bbox(top_unit_tract_geom)[c("ymin", "ymax")] + c(-25000, 25000)
+  ) +
+  labs(
+    title = "NYC Census Tract with the Most Residential Units",
+    subtitle = paste(
+      "Tract:",
+      top_unit_geoid
+    )
+  ) +
+  theme_minimal()
+```
+
+```{r population-density}
+
+#get housing measures
+housing_by_tract <- read_csv(
+  "data/mp03/pluto.csv",
+  col_select = c(
+    bct2020,
+    resarea,
+    unitsres
+  ),
+  show_col_types = FALSE
+) |>
+  group_by(bct2020) |>
+  summarize(
+    total_resarea = sum(
+      resarea,
+      na.rm = TRUE
+    ),
+    total_units = sum(
+      unitsres,
+      na.rm = TRUE
+    )
+  ) |>
+  mutate(
+    GEOID = pluto_to_geoid(bct2020)
+  )
+#join with acs data
+density_data <- housing_by_tract |>
+  inner_join(
+    albanian_tracts_wide |>
+      st_drop_geometry() |>
+      select(
+        GEOID,
+        total_pop
+      ),
+    by = "GEOID"
+  )
+#density measures
+density_data <- density_data |>
+  mutate(
+    pop_per_sqft =
+      total_pop / total_resarea,
+
+    pop_per_unit =
+      total_pop / total_units
+  )
+#densest tract by area
+max_area_density <- density_data |>
+  arrange(
+    desc(pop_per_sqft)
+  ) |>
+  slice(1)
+
+max_area_density
+#densest tract by units
+max_unit_density <- density_data |>
+  arrange(
+    desc(pop_per_unit)
+  ) |>
+  slice(1)
+
+max_unit_density
+#find geometries of densest tracts
+area_density_geom <- albanian_tracts_wide |>
+  filter(
+    GEOID ==
+      (max_area_density |>
+         pull(GEOID))
+  )
+unit_density_geom <- albanian_tracts_wide |>
+  filter(
+    GEOID ==
+      (max_unit_density |>
+         pull(GEOID))
+  )
+#visualize by sq foot
+ggplot() +
+  geom_sf(
+    data = albanian_tracts_wide,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = area_density_geom,
+    fill = "red",
+    color = "black",
+    linewidth = 0.8
+  ) +
+    coord_sf(
+    xlim = st_bbox(unit_density_geom)[c("xmin", "xmax")] + c(-25000, 25000),
+    ylim = st_bbox(unit_density_geom)[c("ymin", "ymax")] + c(-25000, 25000)
+    ) +
+  labs(
+    title =
+      "Highest Population Density per Residential Square Foot"
+  ) +
+  theme_minimal()
+#visualize by units
+ggplot() +
+  geom_sf(
+    data = albanian_tracts_wide,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = unit_density_geom,
+    fill = "blue",
+    color = "black",
+    linewidth = 0.8
+  ) +
+  coord_sf(
+    xlim = st_bbox(unit_density_geom)[c("xmin", "xmax")] + c(-50000, 50000),
+    ylim = st_bbox(unit_density_geom)[c("ymin", "ymax")] + c(-50000, 50000)
+  ) +
+  labs(
+    title =
+      "Highest Population Density per Residential Unit"
+  ) +
+  theme_minimal()
+```
+
+```{r other-metro-areas}
+
+#pivot the cbsa table
+cbsa_wide <- cbsa_dom |>
+  select(
+    GEOID,
+    NAME,
+    variable,
+    estimate
+  ) |>
+  pivot_wider(
+    names_from = variable,
+    values_from = estimate
+  ) |>
+  mutate(
+    pct_albanian =
+      albanian / total_pop
+  )
+
+#largest albanian proportion of population
+largest_albanian_share <- cbsa_wide |>
+  filter(
+    #GEOID != "35620",
+    total_pop > 50000
+  ) |>
+  arrange(
+    desc(pct_albanian)
+  ) |>
+  slice_head(
+    n = 5
+  ) |>
+  select(
+    NAME,
+    pct_albanian,
+    albanian,
+    total_pop
+  )
+
+
+#largest total albanian population
+largest_albanian_population <- cbsa_wide |>
+  filter(
+#    GEOID != "35620",
+    total_pop > 50000
+    ) |>
+  arrange(
+    desc(albanian)
+  ) |>
+  slice_head(
+    n = 5
+  ) |>
+  select(
+    NAME,
+    pct_albanian,
+    albanian,
+    total_pop
+  )
+
+#total albanian population table
+largest_albanian_population |>
+  gt() |>
+  cols_hide( columns = pct_albanian) |>
+  fmt_number(
+    columns = c(
+      albanian,
+      total_pop
+    ),
+    decimals = 0,
+    use_seps = TRUE
+  ) |>
+  cols_label(
+    NAME = "Metro Area",
+    albanian = "Albanian Population",
+    total_pop = "Total Population"
+  ) |>
+  tab_header(
+    title = "Top 5 Metro Areas by Total Albanian Population"
+  ) |>
+  tab_footnote(
+    footnote = "Only non-NYC CBSAs with total population greater than 50,000 were included.",
+    locations = cells_title(
+      groups = "title"
+    )
+  )
+#proportion table
+largest_albanian_share |>
+  gt() |>
+  fmt_number(
+    columns = c(
+      albanian,
+      total_pop
+    ),
+    decimals = 0,
+    use_seps = TRUE
+  ) |>
+  fmt_percent(
+    columns = pct_albanian,
+    decimals = 2
+  ) |>
+  cols_label(
+    NAME = "Metro Area",
+    albanian = "Albanian Population",
+    total_pop = "Total Population",
+    pct_albanian = "Percent albanian"
+  ) |>
+  tab_header(
+    title = "Top 5 Metro Areas by Albanian Share of Population"
+  ) |>
+    tab_footnote(
+    footnote = "Only non-NYC CBSAs with total population greater than 50,000 were included.",
+    locations = cells_title(
+      groups = "title"
+    )
+  )
+  
+```
+
+```{r detroit-distribution}
+
+#mention immigration
+
+#getting the GEOID of detroit
+cbsa_wide |>
+  filter(
+    grepl(
+      "Detroit-Warren-Dearborn",
+      NAME
+    )
+  ) |>
+  select(
+    GEOID,
+    NAME
+  )
+
+#get acs data for detroit
+detroit_ancestry <- get_acs(
+  geography = "cbsa",
+  variables = c(
+    total_pop = "B01003_001",
+    albanian = "B04006_003",
+    german = "B04006_042",
+    irish = "B04006_049",
+    italian = "B04006_051",
+    polish = "B04006_061"
+  ),
+  survey = "acs5",
+  year = 2024
+)
+
+#pivot the table
+detroit_ancestry_wide <- detroit_ancestry |>
+  select(
+    GEOID,
+    NAME,
+    variable,
+    estimate
+  ) |>
+  pivot_wider(
+    names_from = variable,
+    values_from = estimate
+  )
+
+#percentage table
+detroit_ancestry_pct <- detroit_ancestry_wide |>
+  filter(
+    grepl("Detroit-Warren-Dearborn",
+          NAME)
+  ) |>
+  mutate(
+    albanian =   albanian / total_pop,
+    german =  german / total_pop,
+    irish =   irish / total_pop,
+    italian = italian / total_pop,
+    polish =  polish / total_pop
+  )
+
+#reshape for plotting
+detroit_long <- detroit_ancestry_pct |>
+  select(
+    albanian,
+    german,
+    irish,
+    italian,
+    polish
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "ancestry",
+    values_to = "share"
+  ) |>
+  arrange(
+    desc(share)
+  )
+    
+#chart
+ggplot(
+  detroit_long,
+  aes(
+    x = reorder(
+      ancestry,
+      share
+    ),
+    y = share
+  )
+) +
+  geom_col(
+    fill = "steelblue"
+  ) +
+  coord_flip() +
+ scale_y_continuous(
+    labels = scales::percent
+  ) +
+  labs(
+    title = "Selected Ancestries in the Detroit Metro Area",
+    x = "Ancestry",
+    y = "Share of Population"
+  ) +
+  theme_minimal()
+
+#gt table
+detroit_long |>
+  mutate(
+    share = scales::percent(
+      share,
+      accuracy = 0.1
+    )
+  ) |>
+  gt() |>
+  fmt_percent(
+    columns = share,
+    decimals = 1
+  ) |>
+  cols_label(
+    ancestry = "Ancestry",
+    share = "Share of Population"
+  ) |>
+  tab_header(
+    title = "Selected Ancestries in the Detroit Metro Area"
+  )
+  
+
+```
+
+```{r nyc-vs-nonnyc--albanians}
+
+#hint at the history involving immigration for jobs
+
+#US albanian population
+us_albanian <- get_acs(
+  geography = "us",
+  variables = c(
+    albanian = "B04006_003"
+  ),
+  year = 2023,
+  survey = "acs5"
+)
+
+us_albanian_pop <- us_albanian |>
+  pull(estimate)
+
+#Each Metro's albanians
+cbsa_alb_share <- cbsa_wide |>
+  mutate(
+    pct_us_albanian =
+      albanian /
+      us_albanian_pop
+  )
+
+#NYC in particular using its nationwide geoid
+nyc_albanian <- cbsa_alb_share |>
+  filter(
+    GEOID == "35620"
+  ) |>
+  select(
+    NAME,
+    albanian,
+    pct_us_albanian
+  )
+
+#largest albanian metro areas
+largest_albanian_metros <- cbsa_alb_share |>
+  filter(
+    GEOID != "35620"
+  ) |>
+  arrange(
+    desc(albanian)
+  ) |>
+  slice_head(
+    n = 5
+  ) |>
+  select(
+    NAME,
+    albanian,
+    pct_us_albanian
+  )
+
+#combining
+metro_report <- bind_rows(
+  nyc_albanian,
+  largest_albanian_metros
+)
+
+
+#chart for metro areas
+metro_report |>
+  gt() |>
+  fmt_number(
+    columns = albanian,
+    decimals = 0,
+    use_seps = TRUE
+  ) |>
+  fmt_percent(
+    columns = pct_us_albanian,
+    decimals = 2
+  ) |>
+  cols_label(
+    NAME = "Metro Area",
+    albanian = "Albanian Population",
+    pct_us_albanian =
+      "Share of U.S. Albanian Population"
+  ) |>
+  tab_header(
+    title =
+      "Where the U.S. Albanian Population Lives"
+  )
+
+
+#summary table
+nyc_total <- cbsa_alb_share |>
+  filter(
+    GEOID == "35620"
+  ) |>
+  summarize(
+    albanian = sum(albanian)
+  ) |>
+  pull()
+
+top5_total <- cbsa_alb_share |>
+  filter(
+    GEOID != "35620"
+  ) |>
+  arrange(
+    desc(albanian)
+  ) |>
+  slice_head(
+    n = 5
+  ) |>
+  summarize(
+    albanian = sum(albanian)
+  ) |>
+  pull()
+
+rest_us_total <-
+  us_albanian_pop -
+  nyc_total -
+  top5_total
+
+albanian_distribution <- tibble(
+  geography = c(
+    "New York Metro Area",
+    "Top Five Other Metro Areas",
+    "Rest of United States"
+  ),
+  population = c(
+    nyc_total,
+    top5_total,
+    rest_us_total
+  )
+) |>
+  mutate(
+    share =
+      population /
+      us_albanian_pop
+  )
+
+albanian_distribution |>
+  gt() |>
+  fmt_number(
+    columns = population,
+    decimals = 0,
+    use_seps = TRUE
+  ) |>
+  fmt_percent(
+    columns = share,
+    decimals = 2
+  ) |>
+  cols_label(
+    geography = "Location",
+    population = "Albanian Population",
+    share = "Share of U.S. Albanians"
+  ) |>
+  tab_header(
+    title =
+      "Geographic Distribution of the U.S. Albanian Population"
+  )
+
+```
+
+
+```{r population-vs-housing-preliminary-analysis}
+#| echo: FALSE
+#| results: hide
+
+#The following is some of the stat analysis I went through to create the visualizations 
+#used to answer the question: Do we observe a roughly linear relationship 
+#between population and housing (units or area) across NYC tracts
+library(lmtest)
+
+#preparing data for modeling
+density_data <- density_data |>
+  filter(
+    total_pop >0,
+    total_units >0,
+    total_resarea >0
+  )
+
+#units regression
+units_model <- lm(
+  total_pop ~ total_units,
+  data = density_data
+)
+
+#reset test for units
+reset_units <- resettest(units_model)
+#units r2
+units_r2 <- summary(units_model)$r.squared
+
+#units residual plot
+plot(
+  units_model,
+  which = 1
+)
+
+
+#area regression
+area_model <- lm(
+  total_pop ~ total_resarea,
+  data = density_data
+)
+#area residual plot
+plot(
+  area_model,
+  which = 1
+)
+#reset test for area
+reset_area <- resettest(area_model)
+#area r2
+area_r2 <- summary(area_model)$r.squared
+
+
+#log transformation of units plot
+units_model_log <- lm(
+  log(total_pop) ~ log(total_units),
+  data = density_data
+)
+#log units residual chart
+plot(
+  units_model_log,
+  which=1
+)
+units_log_r2 <- summary(units_model_log)$r.squared
+
+#log transformation of area plot
+area_model_log <- lm(
+  log(total_pop) ~ log(total_resarea),
+  data = density_data
+)
+#log area residual plot
+plot(
+  area_model_log,
+  which=1
+)
+
+area_log_r2 <- summary(area_model_log)$r.squared
+
+
+
+#subtitles for charts
+#1
+units_subtitle <- paste0(
+  "R² = ",
+  round(units_r2, 3),
+  " | RESET p = ",
+  signif(reset_units$p.value, 3)
+)
+#2 
+area_subtitle <- paste0(
+  "R² = ",
+  round(area_r2, 3),
+  " | RESET p = ",
+  signif(reset_area$p.value, 3)
+)
+
+
+
+```
+
+Population and housing exhibit a strong positive relationship across NYC census tracts, but the relationship is not perfectly linear. A LOESS smoother falls below the fitted linear trend among tracts with the largest numbers of residential units and residential floor area, indicating that population increases more slowly than a constant-slope model would predict. However, after applying a log-log transformation, the relationship becomes approximately linear and residuals exhibit roughly constant variance. This suggests that population scales proportionally with housing rather than increasing at a constant rate, implying a nonlinear but highly structured relationship between population and housing across NYC tracts.
+
+```{r stat-visualizations}
+#| code-fold: FALSE
+#| results: hide
+
+
+#add explanation
+
+# Population vs Residential Units with linear fit and LOESS Smoother
+g1 <- ggplot(
+  density_data,
+  aes(
+    x = total_units,
+    y = total_pop
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 0.8
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "firebrick",
+    linewidth = 1
+  ) +
+  geom_smooth(
+    color = "steelblue",
+    linewidth = 1,
+    se = FALSE
+  ) +
+  annotate(
+  "label",
+  x = Inf,
+  y = Inf,
+  hjust = 1.1,
+  vjust = 1.1,
+  size = 3.5,
+  label = units_subtitle
+  )+
+  labs(
+    title = "Population vs Residential Units",
+    x = "Residential Units",
+    y = "Population"
+  ) +
+  theme_minimal()
+
+
+#Population vs residential area with linear fit and LOESS smoother
+g2 <- ggplot(
+  density_data,
+  aes(
+    x = total_resarea,
+    y = total_pop
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 0.8
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "firebrick",
+    linewidth = 1
+  ) +
+  geom_smooth(
+    color = "steelblue",
+    linewidth = 1,
+    se = FALSE
+  ) +
+  annotate(
+  "label",
+  x = Inf,
+  y = Inf,
+  hjust = 1.1,
+  vjust = 1.1,
+  size = 3.5,
+  label = area_subtitle
+  )+
+  labs(
+    title = "Population vs Residential Area",
+    x = "Residential Area (sq ft)",
+    y = "Population"
+  ) +
+  theme_minimal()
+
+
+#log-log transformation of population vs units
+g3 <- ggplot(
+  density_data,
+  aes(
+    x = log(total_units),
+    y = log(total_pop)
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 0.8
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "firebrick",
+    linewidth = 1
+  ) +
+  annotate(
+    "label",
+    x = Inf,
+    y = Inf,
+    hjust = 1.1,
+    vjust = 1.1,
+    size = 3.5,
+    label = paste0(
+      "R² = ",
+      round(summary(units_model_log)$r.squared,3)
+    )
+  ) +
+  labs(
+    title = "Log Population vs Log Residential Units",
+    x = "log(Residential Units)",
+    y = "log(Population)"
+  ) +
+  theme_minimal()
+
+
+#residual plot for log-log transformation of population vs units
+g4 <- density_data |>
+  mutate(
+    fitted = fitted(units_model_log),
+    residuals = residuals(units_model_log)
+  ) |>
+  ggplot(
+    aes(
+      x = fitted,
+      y = residuals
+    )
+  ) +
+  geom_point(
+    alpha = 0.3,
+    size = 0.8
+  ) +
+  geom_hline(
+    yintercept = 0,
+    color = "firebrick",
+    linewidth = 0.7
+  ) +
+  labs(
+    title = "Residuals vs Fitted Values",
+    subtitle = "log(Population) ~ log(Residential Units)",
+    x = "Fitted Values",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+
+
+#log-log transformation of population vs area
+
+g5 <-ggplot(
+  density_data,
+  aes(
+    x = log(total_resarea),
+    y = log(total_pop)
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 0.8
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "firebrick",
+    linewidth = 1
+  ) +
+  annotate(
+    "label",
+    x = Inf,
+    y = Inf,
+    hjust = 1.1,
+    vjust = 1.1,
+    size = 3.5,
+    label = paste0(
+      "R² = ",
+      round(summary(area_model_log)$r.squared,3)
+    )
+  )+
+  labs(
+    title = "Log Population vs Log Residential Area",
+    x = "log(Residential Area)",
+    y = "log(Population)"
+  ) +
+  theme_minimal()
+
+
+##residual plot for log-log transformation of population vs units
+g6 <- density_data |>
+  mutate(
+    fitted = fitted(area_model_log),
+    residuals = residuals(area_model_log)
+  ) |>
+  ggplot(
+    aes(
+      x = fitted,
+      y = residuals
+    )
+  ) +
+  geom_point(
+    alpha = 0.3,
+    size = 0.8
+  ) +
+  geom_hline(
+    yintercept = 0,
+    color = "firebrick",
+    linewidth = 0.7
+  ) +
+  labs(
+    title = "Residuals vs Fitted Values",
+    subtitle = "log(Population) ~ log(Residential Area)",
+    x = "Fitted Values",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+
+```
+
+```{r visualization-display}
+
+library(patchwork)
+
+(g1 | g2 | g3) /
+(g4 | g5 | g6)
+
+```
+
+
+
+```{r highest-buildings}
+
+floors_by_tract <- pluto |>
+    arrange(desc(numfloors))
+
+highest_buildings_tracts <- floors_by_tract |>
+  slice_head(n=10)
+
+highest_floors_geoids <- highest_buildings_tracts |>
+  pull(bct2020) |>
+  pluto_to_geoid()
+
+highest_buildings_tract_geom <- albanian_tracts_wide |>
+  filter(GEOID %in% unlist(highest_floors_geoids)) |>
+  pull(geometry)
+
+#fix labs
+ggplot() +
+  geom_sf(
+    data = albanian_tracts_wide,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = highest_buildings_tract_geom,
+    fill = "red",
+    color = "black",
+    linewidth = 0.8
+  ) +
+  coord_sf(
+    xlim = st_bbox(highest_buildings_tract_geom)[c("xmin", "xmax")] + c(-10000, 10000),
+    ylim = st_bbox(highest_buildings_tract_geom)[c("ymin", "ymax")] + c(-10000, 10000)
+  ) +
+  labs(
+    title = "NYC Census Tracts with the Tallest Buildings",
+    subtitle = paste(
+      "Tract:",
+      highest_floors_geoids
+    )
+  ) +
+  theme_minimal()
+
+
+
+```
+
+
+```{r nyc-population-density}
+
+#make prettier
+ggplot(data = albanian_tracts_wide) +
+  geom_sf(aes(fill = total_pop), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "magma", direction = -1, name = "total_pop")
+
+
+```
+
+```{r commercial-population} 
+#make in-line
+
+commercial_tracts <- pluto |>
+  filter(comarea>resarea)
+
+commercial_geoids <- commercial_tracts |>
+  pull(bct2020) |>
+  pluto_to_geoid()
+
+commercial_population <- albanian_tracts_wide |>
+  filter(GEOID %in% commercial_geoids) |>
+  summarize(commercial_population = sum(total_pop))
+
+paste0("The population of districts that have more commercial space than residential space is ",
+         commercial_population$commercial_population)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+Microsoft Co-Pilot  was used to generate code while completing this 
+project. No other generative AI tools were used.
+
+:::
