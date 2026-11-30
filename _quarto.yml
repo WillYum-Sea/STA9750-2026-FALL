@@ -38,7 +38,7 @@ website:
           - text: "Clean Transit"
             href: mp02.qmd
             
-          - text: "Përshëndetje NYC"
+          - text: "Përshëndetje NYC!"
             href: mp03.qmd
             
           - text: "Project 4"

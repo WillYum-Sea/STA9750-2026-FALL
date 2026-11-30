@@ -1831,9 +1831,7 @@ girafe(
 <br>
 <br>
 
-::: {.columns}
 
-::: {.column width="45%"}
 ```{r writeup-visualizations}
 #| echo: FALSE
 
@@ -1858,13 +1856,11 @@ girafe(
   )
 )
 ```
-:::
 
-::: {.column width="55%"}
+<br>
+<br>
 
-
-
-The New York metro area has a population of `r cbsa_albanian$estimate[1215]`. Of those almost 20,000,000 people,  
+The New York metro area has a population of `r format(cbsa_albanian$estimate[1215], scientific=FALSE, big.mark = ",")`. Of those almost 20,000,000 people,  
 `r format(sum(nta_albanian$albanian), scientific = FALSE, big.mark = ',')` say "Jam Shqiptar," or on Arthur Avenue in the Bronx, "I'm Albanian."
 In totality, Albanians only make up `r format(signif(cbsa_albanian$estimate[1215]/sum(nta_albanian$albanian)/100 ,2),big.mark = ",")`% of New York, but their immigration and subsequent founding of small businesses and property purchases have led to interesting cultural impacts. 
 
@@ -1887,10 +1883,7 @@ After the fall of Soviet Union and during political unrest in the Balkans, many 
 
 We can see from the maps pictured here that the pattern of moving to an already established community did not stop. There are small, discrete pockets of Albanians around Pelham Parkway in the Bronx, Southern Queens, Southern Brooklyn, and East Staten Island.
 
-:::
-
-
-:::
+<br>  
 
 ::: {.callout-note title="AI Usage Statement" collapse="true"}
 
