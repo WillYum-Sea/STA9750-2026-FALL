@@ -21,10 +21,13 @@ Welcome to Mini-Project #03! In this mini-project, we will explore patterns of p
 Your analysis will principally rely on data from the American Community Survey (ACS), the long-running premier national survey conducted by the US Census Bureau. Unlike the decadal census, which occurs once every ten years, the ACS is constantly collecting new data, giving a up-to-date picture of the American public. ACS data is released across a range of granularities, from national averages to small census-block level estimates. High-level estimates, e.g., those for the country as a whole or individual states, are published on a year-by-year basis, in a data product often called “ACS-1” since they are derived from samples taken in a one-year window. In order to preserve respondent privacy and ensure statistical reliability at finer scales, ACS estimates for smaller regions are published based on a rolling five-year window: these estimates are known as “ACS-5”.2 Larger regions are also available from ACS-5 to avoid alignment issues, but these are a bit less useful to us.
 
 We will combine ACS estimates with data on NYC’s built environment, available to us via PLUTO (Primary Land Use Tax Output), NYC’s primary database of buildings. By giving us additional information about the number of residential units and the total residential square footage within each census block, this will allow us to better understand how population density and demographic concentration relate to residential density in NYC.
-
+<br>
+<br>
 ```{r dependencies}
+#| code-summary: Packages
 #| code-fold: TRUE
-#| results: hide
+#| warning: FALSE
+
 
 library(tidyverse)
 library(stringr)
@@ -38,12 +41,18 @@ library(sf)
 library(httr2)
 library(purrr)
 library(scales)
+library(grid)
+library(ggiraph)
 
 ```
-
+<br>
+<br>
 
 ```{r acs-data-CBSA-population}
-cbsa_dom <- get_acs(
+#| code-fold: FALSE
+#| code-summary: Gathering ACS Population Data
+
+cbsa_albanian <- get_acs(
   geography = "cbsa",
   variables = c(
     total_pop = "B01003_001",
@@ -52,12 +61,16 @@ cbsa_dom <- get_acs(
   survey = "acs5",
   year = 2024
 )
-cbsa_dom
+head(cbsa_albanian)
 
 ```
-
+This function pulls data for metro area names, total population, Albanian population, and GEOID, which will be used later to get NYC Census tract-specific visualizations.
+<br>
+<br>
 
 ```{r acs-data-NYC-tract-population}
+#| code-fold: FALSE
+#| code-summary: Gathering NYC Tract Data
 
 # Cache downloaded Census shapefiles for future use
 options(tigris_use_cache = TRUE)
@@ -94,13 +107,18 @@ albanian_tracts_wide <- albanian_tracts |>
     pct_albanian =   albanian / total_pop
   )
 
-albanian_tracts_wide
+head(albanian_tracts_wide)
 
 
 ```
-
-
+This block creates a set of data for census tracts specifically in NYC, and reshapes that data to be more readable.
+<br>
+<br>
 ```{r file-download}
+#| code-fold: FALSE
+#| output: FALSE
+#| code-summary: Downloading NTA Geometries
+
 
 load_nyc_nta <- function() {
   
@@ -189,7 +207,15 @@ load_nyc_nta()
 
 ```
 
+This function pulls data from NYC Open Data to get the names and geometries on each of New York City's neighborhood tabulation areas, which will be used later. 
+<br>
+<br>
+
 ```{r aggregate-datasets}
+#| code-fold: FALSE
+#| warning: FALSE
+#| output: FALSE
+#| code-summary: Data Shaping
 
 #save the downloaded nta data as a variable
 nta_sf <- st_read(
@@ -222,14 +248,14 @@ nta_demo <- nta_tracts |>
     pct_albanian = albanian / total_pop * 100
   )
 
-
-
-
 ```
 
-
+This code combines datasets.
+<br>
+<br>
 ```{r PLUTO-download}
-
+#| code-fold: FALSE
+#| code-summary: Downloading PLUTO Data
 load_pluto <- function() {
 
   options(timeout = 300)
@@ -359,7 +385,7 @@ load_pluto <- function() {
     page_number <- page_number + 1
     
 
-    #Responsible API use -- this should make the download ~21.5 minutes ##will try to optimize later, probably with page size
+    #Responsible API
 
     Sys.sleep(0.25)
 
@@ -413,8 +439,15 @@ nrow(read.csv("data/mp03/pluto.csv"))
 
 ```
 
+This function pulls data from PLUTO (Primary Land Use Tax Output), NYC’s primary database of buildings. It works by starting with a base url then appending the required columns (Luckily, this system is quite straightforward with adjusting the url for different columns.), and pulls 50,000 records at a time. After it adds the block of records to a list of all the download records, it adjusts the url to pull the next 50000 (i.e. records 1-50,000 then 50,001-100000 etc.) until it reads that a block pulled less than 50,000 records. The function then breaks, writes a .csv file, and caches it. It also tells us how many records were pulled, just in case it breaks early due to a server error or something of that sort.
 
+The function can take a decent amount of time to run, so we include a timer for total runtime and checks to see where a download went wrong if it does. We see that the resulting file is quite large, so it will be cached in a new directory.
+<br>
+<br>
 ```{r pluto-to-geoid}
+#| code-fold: FALSE
+#| code-summary: GEOID Converter Function
+
 pluto_to_geoid <- function(bct2020){
 
   borough_code <- substr(
@@ -446,7 +479,18 @@ pluto_to_geoid <- function(bct2020){
 }
 ```
 
+This is a function that will be used later to swap GEOIDs quickly between different datasets for quicker visualizations and easier to understand code.
+
+<br>
+<br>
+
+# EDA Questions
+
+## Which NYC census tract has the most office floor area in NYC?
+
 ```{r office-space}
+#| code-fold: FALSE
+#| code-summary: Most Office Space
 
 #read into cached PLUTO file
 pluto <- read_csv(
@@ -510,8 +554,17 @@ ggplot() +
 
 
 ```
+This graph displays the census tract which contains the largest amount of office space. Unsurprisingly, it lies in downtown Manhattan near Battery Park.
+
+<br>
+<br>
+
+## Which NYC NTA has the most residential units
 
 ```{r residential-units}
+#| code-fold: FALSE
+#| code-summary: Most Residential Units
+
 
 units_by_tract <- read_csv(
   "data/mp03/pluto.csv",
@@ -569,8 +622,16 @@ ggplot() +
   ) +
   theme_minimal()
 ```
+The census tract with the most residential units is in the Bronx between the Allerton Ave 2/5 station and the Burke Ave 2/5 station -- two stations I know very well because I lived on the other side of the Botanical Gardens / Bronx Park (the large New Jersey shaped tract right next to it) for several years. The slightly smaller triangle shaped tract on the opposite side is Fordham University (Belmont), around which I lived.
+<br>
+<br>
 
-```{r population-density}
+## Which NYC census tract has the highest population density, measured as population per square foot of residential space?
+
+```{r population-density-calculation}
+#| code-fold: FALSE
+#| output: FALSE
+#| code-summary: Densest Population by Units and Area
 
 #get housing measures
 housing_by_tract <- read_csv(
@@ -630,7 +691,8 @@ max_unit_density <- density_data |>
     desc(pop_per_unit)
   ) |>
   slice(1)
-
+```
+```{r desnse-data-and-visualizations}
 max_unit_density
 #find geometries of densest tracts
 area_density_geom <- albanian_tracts_wide |>
@@ -683,8 +745,8 @@ ggplot() +
     linewidth = 0.8
   ) +
   coord_sf(
-    xlim = st_bbox(unit_density_geom)[c("xmin", "xmax")] + c(-50000, 50000),
-    ylim = st_bbox(unit_density_geom)[c("ymin", "ymax")] + c(-50000, 50000)
+    xlim = st_bbox(unit_density_geom)[c("xmin", "xmax")] + c(-25000, 25000),
+    ylim = st_bbox(unit_density_geom)[c("ymin", "ymax")] + c(-25000, 25000)
   ) +
   labs(
     title =
@@ -693,10 +755,19 @@ ggplot() +
   theme_minimal()
 ```
 
+The highest population density in comparison to both residential units and area is in Harlem, right by the 125th St ACBD Station.
+<br>
+<br>
+
+## What 5 metro areas, other than NYC, have the largest share of population that identify with your ancestry of interest?
+
 ```{r other-metro-areas}
+#| code-fold: FALSE
+#| code-sumary: Albanians in Other Metro Areas
+
 
 #pivot the cbsa table
-cbsa_wide <- cbsa_dom |>
+cbsa_wide <- cbsa_albanian |>
   select(
     GEOID,
     NAME,
@@ -809,10 +880,14 @@ largest_albanian_share |>
   )
   
 ```
+<br>
+<br>
+
+## Describe the distribution of ancestries in a large non-NYC city of your choosing from the previous question.
 
 ```{r detroit-distribution}
-
-#mention immigration
+#| code-fold: FALSE
+#| code-summary: Non-NYC Distribution of Albanians
 
 #getting the GEOID of detroit
 cbsa_wide |>
@@ -936,9 +1011,14 @@ detroit_long |>
 
 ```
 
-```{r nyc-vs-nonnyc--albanians}
+<br>
+<br>
 
-#hint at the history involving immigration for jobs
+## As a percentage of all US residents who identify with your ancestry of interest, how many live in NY and how many live in other major metro areas?
+
+```{r nyc-vs-nonnyc--albanians}
+#| code-fold: FALSE
+#| code-sumamry: Albanians All Over the U.S.
 
 #US albanian population
 us_albanian <- get_acs(
@@ -1091,11 +1171,15 @@ albanian_distribution |>
 
 ```
 
+<br>
+<br>
+
+## Do we observe a roughly linear relationship between population and housing (units or area) across NYC tracts or is the relationship more complex?
 
 ```{r population-vs-housing-preliminary-analysis}
-#| echo: FALSE
-#| results: hide
-
+#| code-fold: TRUE
+#| output: FALSE
+#| code-summary: Initial Statistical Tests
 #The following is some of the stat analysis I went through to create the visualizations 
 #used to answer the question: Do we observe a roughly linear relationship 
 #between population and housing (units or area) across NYC tracts
@@ -1121,7 +1205,7 @@ reset_units <- resettest(units_model)
 units_r2 <- summary(units_model)$r.squared
 
 #units residual plot
-plot(
+g1residuals <- plot(
   units_model,
   which = 1
 )
@@ -1133,7 +1217,7 @@ area_model <- lm(
   data = density_data
 )
 #area residual plot
-plot(
+g2residuals <- plot(
   area_model,
   which = 1
 )
@@ -1190,14 +1274,10 @@ area_subtitle <- paste0(
 
 ```
 
-Population and housing exhibit a strong positive relationship across NYC census tracts, but the relationship is not perfectly linear. A LOESS smoother falls below the fitted linear trend among tracts with the largest numbers of residential units and residential floor area, indicating that population increases more slowly than a constant-slope model would predict. However, after applying a log-log transformation, the relationship becomes approximately linear and residuals exhibit roughly constant variance. This suggests that population scales proportionally with housing rather than increasing at a constant rate, implying a nonlinear but highly structured relationship between population and housing across NYC tracts.
-
-```{r stat-visualizations}
-#| code-fold: FALSE
-#| results: hide
-
-
-#add explanation
+```{r stat-visualizations-creation}
+#| code-fold: TRUE
+#| output: FALSE
+#| code-summary: Visualization Creation
 
 # Population vs Residential Units with linear fit and LOESS Smoother
 g1 <- ggplot(
@@ -1227,14 +1307,42 @@ g1 <- ggplot(
   y = Inf,
   hjust = 1.1,
   vjust = 1.1,
-  size = 3.5,
+  size = 3,
   label = units_subtitle
   )+
   labs(
-    title = "Population vs Residential Units",
+    title = "Population vs Units",
     x = "Residential Units",
     y = "Population"
   ) +
+  theme_minimal()
+
+#residual plot for population vs units
+g1residuals <- 
+  ggplot(
+    data = data.frame(
+      fitted = units_model$fitted,
+      residuals = units_model$residuals
+    ),
+    aes(
+      x = fitted,
+      y = residuals
+      )
+    ) +
+    geom_point(
+      alpha = 0.3,
+      size = 0.8
+    ) +
+    geom_hline(
+      yintercept = 0,
+      color = "firebrick",
+      linewidth = 0.7
+    ) +
+    labs(
+      title = "Unit Model Residuals",
+      x = "Fitted Values",
+      y = "Residuals"
+    ) +
   theme_minimal()
 
 
@@ -1266,16 +1374,43 @@ g2 <- ggplot(
   y = Inf,
   hjust = 1.1,
   vjust = 1.1,
-  size = 3.5,
+  size = 3,
   label = area_subtitle
   )+
   labs(
-    title = "Population vs Residential Area",
+    title = "Population vs Area",
     x = "Residential Area (sq ft)",
     y = "Population"
   ) +
   theme_minimal()
 
+#residuals for population vs resarea
+g2residuals <- 
+  ggplot(
+    data = data.frame(
+      fitted = area_model$fitted,
+      residuals = area_model$residuals
+    ),
+    aes(
+      x = fitted,
+      y = residuals
+      )
+    ) +
+    geom_point(
+      alpha = 0.3,
+      size = 0.8
+    ) +
+    geom_hline(
+      yintercept = 0,
+      color = "firebrick",
+      linewidth = 0.7
+    ) +
+    labs(
+      title = "Area Model Residuals",
+      x = "Fitted Values",
+      y = "Residuals"
+    ) +
+  theme_minimal()
 
 #log-log transformation of population vs units
 g3 <- ggplot(
@@ -1300,22 +1435,22 @@ g3 <- ggplot(
     y = Inf,
     hjust = 1.1,
     vjust = 1.1,
-    size = 3.5,
+    size = 3,
     label = paste0(
       "R² = ",
       round(summary(units_model_log)$r.squared,3)
     )
   ) +
   labs(
-    title = "Log Population vs Log Residential Units",
-    x = "log(Residential Units)",
+    title = "Log Population vs Log Units",
+    x = "log(Units)",
     y = "log(Population)"
   ) +
   theme_minimal()
 
 
 #residual plot for log-log transformation of population vs units
-g4 <- density_data |>
+g3residuals <- density_data |>
   mutate(
     fitted = fitted(units_model_log),
     residuals = residuals(units_model_log)
@@ -1336,8 +1471,7 @@ g4 <- density_data |>
     linewidth = 0.7
   ) +
   labs(
-    title = "Residuals vs Fitted Values",
-    subtitle = "log(Population) ~ log(Residential Units)",
+    title = "log(Units) Residuals",
     x = "Fitted Values",
     y = "Residuals"
   ) +
@@ -1346,7 +1480,7 @@ g4 <- density_data |>
 
 #log-log transformation of population vs area
 
-g5 <-ggplot(
+g4 <-ggplot(
   density_data,
   aes(
     x = log(total_resarea),
@@ -1368,14 +1502,14 @@ g5 <-ggplot(
     y = Inf,
     hjust = 1.1,
     vjust = 1.1,
-    size = 3.5,
+    size = 3,
     label = paste0(
       "R² = ",
       round(summary(area_model_log)$r.squared,3)
     )
   )+
   labs(
-    title = "Log Population vs Log Residential Area",
+    title = "log(population) vs log(area)",
     x = "log(Residential Area)",
     y = "log(Population)"
   ) +
@@ -1383,7 +1517,7 @@ g5 <-ggplot(
 
 
 ##residual plot for log-log transformation of population vs units
-g6 <- density_data |>
+g4residuals <- density_data |>
   mutate(
     fitted = fitted(area_model_log),
     residuals = residuals(area_model_log)
@@ -1404,8 +1538,7 @@ g6 <- density_data |>
     linewidth = 0.7
   ) +
   labs(
-    title = "Residuals vs Fitted Values",
-    subtitle = "log(Population) ~ log(Residential Area)",
+    title = "log(Area) Residuals",
     x = "Fitted Values",
     y = "Residuals"
   ) +
@@ -1413,18 +1546,50 @@ g6 <- density_data |>
 
 ```
 
-```{r visualization-display}
+```{r visualization-display-nonlog}
 
-library(patchwork)
-
-(g1 | g2 | g3) /
-(g4 | g5 | g6)
+(
+  (g1 | g2) /
+  (g1residuals | g2residuals)
+) +
+plot_annotation(
+  title = "Population and Housing Relationships Across NYC Census Tracts",
+  subtitle = paste(
+    "Red lines represent linear fits.",
+    "Blue lines represent LOESS smoothers."
+  )
+)
 
 ```
 
+We can see that the LOESS smooth line diverges from the linear regression line significantly, and the residual plot of each line implies a lack of constant variance -- suggesting a more complicated relationship may exist. The RESET test p-value also indicates that there may be a missing polynomial term in our model. A linear regression does not seem appropriate here. In general, large housing concentrations are associated with large populations. However, the highest-unit neighborhoods contain fewer residents than the simple linear model predicts. Additional housing units generate progressively smaller increases in population.
 
+<br>
+<br>
+```{r visualization-display-log}
+(
+  (g3 | g4) /
+  (g3residuals | g4residuals)
+) +
+plot_annotation(
+  title = "log-log Transformed Graphs",
+  subtitle = paste(
+    "Red lines represent linear fits."
+  )
+)
+
+
+```
+
+Performing a log-log transformation on the data yields better results: roughly linear relationship between Actual and Fitted values, more randomly scattered residuals, and a significantly higher R² value. This would suggest the relationship is proportional rather than linear (i.e. a 10% increase in housing units tends to be associated with approximately β1​×10% increase in population). In this analysis, the equal-variance assumption is more plausible, prediction error is more stable across neighborhood sizes, and housing as a variable captures more of the variation in population. However, this analysis still rejects the NULL in a RESET test, suggesting even further that there is a non-linear relationship between housing and population. Although this indicates model misspecification, the transformed model provides a more appropriate representation of the underlying relationship and motivate exploration of multivariable specifications incorporating additional housing characteristics.
+<br>
+<br>
+
+## What are the NTAs with highest buildings?
 
 ```{r highest-buildings}
+#| code-fold: FALSE
+#| code-summary: Highest Buildings
 
 floors_by_tract <- pluto |>
     arrange(desc(numfloors))
@@ -1470,7 +1635,10 @@ ggplot() +
 
 
 ```
+<br>
+<br>
 
+## Visualize how population density varies across NYC
 
 ```{r nyc-population-density}
 
@@ -1481,9 +1649,12 @@ ggplot(data = albanian_tracts_wide) +
 
 
 ```
+<br>
+<br>
+
+## How many New Yorkers live in areas that could be described as ‘primarily commercial'
 
 ```{r commercial-population} 
-#make in-line
 
 commercial_tracts <- pluto |>
   filter(comarea>resarea)
@@ -1496,23 +1667,230 @@ commercial_population <- albanian_tracts_wide |>
   filter(GEOID %in% commercial_geoids) |>
   summarize(commercial_population = sum(total_pop))
 
-paste0("The population of districts that have more commercial space than residential space is ",
-         commercial_population$commercial_population)
+#paste0("The population of districts that have more commercial space than residential space is ",
+#         commercial_population$commercial_population)
 ```
 
+"Primarily Commercial" is defined as tracts which have more commercial space than residential space. The total population of these spaces is ~`r format(signif(commercial_population$commercial_population,6),scientific = FALSE, big.mark = ",")`
+
+<br>
+<br>
+
+```{r the-written-part}
+#| output: FALSE
+#| code-fold: TRUE
+#| code-summary: Albanian NYC Maps
+
+nyc_share <-
+  sum(albanian_tracts_wide$albanian, na.rm = TRUE) /
+  sum(albanian_tracts_wide$total_pop, na.rm = TRUE)
+
+
+#albanians by neighborhood
+albanian_map <-
+  albanian_tracts_wide |>
+  mutate(
+    tract_share =
+      albanian / total_pop,
+
+    lq =
+      tract_share / nyc_share
+  )
+
+albanian_tracts_with_nta <-
+  st_join(
+    albanian_tracts_wide,
+    nta_sf |>
+      select(
+        NTA2020,
+        NTAName
+      ),
+    join = st_intersects,
+    largest = TRUE
+  )
+
+nta_albanian <-
+  albanian_tracts_with_nta |>
+  st_drop_geometry() |>
+  group_by(
+    NTA2020,
+    NTAName
+  ) |>
+  summarize(
+    total_pop =
+      sum(
+        total_pop,
+        na.rm = TRUE
+      ),
+    albanian =
+      sum(
+        albanian,
+        na.rm = TRUE
+      )
+  ) |>
+  mutate(
+    pct_albanian =
+      albanian /
+      total_pop
+  )
+
+nta_map <-
+  nta_sf |>
+  left_join(
+    nta_albanian,
+    by = c(
+      "NTA2020",
+      "NTAName"
+    )
+  )
+
+nta_plot <-
+  ggplot(
+    nta_map
+  ) +
+  geom_sf_interactive(
+    aes(
+      fill = pct_albanian,
+      tooltip = paste0(
+        NTAName,
+        "\nAlbanian Population: ",
+        scales::comma(albanian),
+        "\nTotal Population: ",
+        scales::comma(total_pop),
+        "\nPercent Albanian: ",
+        scales::percent(
+          pct_albanian,
+          accuracy = 0.1
+        )
+      )
+    ),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_fill_viridis_c(
+    option = "turbo",
+    labels = scales::percent
+  ) +
+  labs(
+    title = "Albanian Population Concentration by NYC Neighborhood",
+    fill = "% Albanian"
+  ) +
+  theme_minimal()
+
+girafe(
+  ggobj = nta_plot,
+  width_svg = 11,
+  height_svg = 8
+)
+
+
+#albanians by tract
+albanian_population_heatmap <-
+  ggplot(
+    albanian_map
+  ) +
+  geom_sf_interactive(
+    aes(
+      fill = pct_albanian,
+      tooltip = paste0(
+        NAME,
+        "\nAlbanian Population: ",
+        comma(albanian),
+        "\nPopulation: ",
+        comma(total_pop),
+        "\nPercent Albanian: ",
+        percent(
+          pct_albanian,
+          accuracy = 0.01
+        )
+      )
+    ),
+    color = NA
+  ) +
+  scale_fill_viridis_c(
+    option = "turbo",
+    labels = percent
+  ) +
+  labs(
+    title = "A More Granular Look at the Albanian Population",
+    fill = "% Albanian"
+  ) +
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank()
+  )
+
+girafe(
+  ggobj = albanian_population_heatmap,
+  width_svg = 10,
+  height_svg = 7
+)
+
+```
+
+<br>
+<br>
+
+::: {.columns}
+
+::: {.column width="45%"}
+```{r writeup-visualizations}
+#| echo: FALSE
+
+girafe(
+  ggobj = nta_plot,
+  width_svg = 10,
+  height_svg = 8,
+  options = list(
+    opts_sizing(
+    rescale = TRUE
+    )    
+  )
+)
+girafe(
+  ggobj = albanian_population_heatmap,
+  width_svg = 10,
+  height_svg = 8,
+  options = list(
+    opts_sizing(
+    rescale = TRUE
+    )
+  )
+)
+```
+:::
+
+::: {.column width="55%"}
 
 
 
+The New York metro area has a population of `r cbsa_albanian$estimate[1215]`. Of those almost 20,000,000 people,  
+`r format(sum(nta_albanian$albanian), scientific = FALSE, big.mark = ',')` say "Jam Shqiptar," or on Arthur Avenue in the Bronx, "I'm Albanian."
+In totality, Albanians only make up `r format(signif(cbsa_albanian$estimate[1215]/sum(nta_albanian$albanian)/100 ,2),big.mark = ",")`% of New York, but their immigration and subsequent founding of small businesses and property purchases have led to interesting cultural impacts. 
+
+For example, not one but *two* Little Italies (in both Manhattan and the Bronx) are inescapably Albanian. From the [Luna Cafe](https://www.lunacafebx.com/) to [Çka Ka Qëllu](https://ckakaqellu.com/) with one location right around the corner and one downtown -- their overt presence can be seen. What's more interesting is their more silent influence of private ownership of businesses and apartment buildings.
+
+Dexter Filkins, in his New York Times article titled [*The Albanian Connection; As Italians Move Up, a New Group Does the Pizza and Pasta*](https://www.nytimes.com/2001/04/03/nyregion/the-albanian-connection-as-italians-move-up-a-new-group-does-the-pizza-and-pasta.html?searchResultPosition=2), he says: 
 
 
+> *"Exact numbers are hard to come by, but some restaurateurs say ethnic Albanians own or operate more than 100 Italian restaurants and pizzerias in the metropolitan region, including all five boroughs, Westchester County, Connecticut and New Jersey.*"
+
+and this trend noticed all the way back in 2001 seems to have continued. Walking through downtown Little Italy, I've personally heard people speaking Albanian, and even gotten discounted Italian food because I was with someone who could speak it. Numerous posts and articles ask the same question as me: *Why are there so many Albanians owning pizza shops?*
+
+The origin of this phenomenon has to do with the history of Albanian immigration in the U.S. The process consisted of three main waves. 
+
+Albanians originally began settling as factory workers in America in the early 1900s. This is why there is also a large, seemingly random, population of Albanians in Michigan -- the car manufacturing industry. These people had working class jobs -- construction workers, food service, porters, and -- in New York City -- as building superintendents.
+
+A second wave came post-WWII when Enver Hoxha came to power, the leader of Albania from 1944 to 1985. When leaving, many often stopped in Italy, just across the Mediterranean, afterwhich they moved to areas that already had Albanians. In New York's case, this was largely in the Bronx.
+
+After the fall of Soviet Union and during political unrest in the Balkans, many Albanians emigrated. By this time, after real estate prices plummeted in the 70s and 80s, many Albanians that were previously working service jobs (namely, the superintendents) ended up purchasing apartment buildings and small businesses by pooling funds with friends and family in the community. The results can be seen today, with claims that over a third of the Bronx's buildings and, ironically, the pizza shops are owned by Albanians.
+
+We can see from the maps pictured here that the pattern of moving to an already established community did not stop. There are small, discrete pockets of Albanians around Pelham Parkway in the Bronx, Southern Queens, Southern Brooklyn, and East Staten Island.
+
+:::
 
 
-
-
-
-
-
-
+:::
 
 ::: {.callout-note title="AI Usage Statement" collapse="true"}
 
