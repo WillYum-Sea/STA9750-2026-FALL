@@ -1,0 +1,913 @@
+---
+title: "Protected Bike Lanes, Neighborhood Inequality, and Cyclist Casualties"
+subtitle: "STA 9750 | Individual Research Report"
+author: "Willie Carlock"
+date: "2026-12-17"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-location: right
+    toc-depth: 3 
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-copy: true
+    fig-align: center
+    fig-cap-location: bottom
+    tbl-cap-location: top
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(sf)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(marginaleffects)
+library(patchwork)
+library(gt)
+# Replace these helpers with existing project definitions if necessary.
+if (!exists("derived")) derived <- function(x) file.path("derived", x)
+if (!exists("out")) out <- function(x) file.path("docs", "figures", x)
+```
+
+::: {.callout-note appearance="simple" icon=false}
+## Research questions
+
+**Overall question:** Is New York building protected bike lanes where they're needed most?
+
+**Specific question:** Does neighborhood poverty or racial composition modify the association between protected bike lane coverage and cyclist casualties?
+
+**Method:** Separate negative binomial interaction regressions, conditional predictions, and rate-ratio curves.
+:::
+
+# Executive Summary {.unnumbered}
+
+Protected bicycle lanes are intended to improve cyclist safety, yet the observed relationship between lane coverage and casualty counts may vary across neighborhoods. This report examines whether the association between protected bike lane coverage and cyclist casualties differs by neighborhood poverty and the percentage of residents who are black. The unit of analysis is the New York City Neighborhood Tabulation Area (NTA). The analysis performs a  negative binomial regression and extends it by adding a lane-coverage interaction with each neighborhood characteristic in a separate model.
+
+The analysis evaluates two outcomes: predicted cyclist casualty counts at representative levels of each moderator, and conditional rate ratios for a ten-percentage-point increase in protected lane coverage. Both are accompanied by confidence intervals.
+
+# Introduction
+
+## Motivation and overall question
+
+In other analyses, the data suggested that NYC has several areas, many poor and black, that have a high biker casualty rate and low coverage of protective bike lanes. The purpose of this analysis is to determine if there is a reason why the city has chosen not to build protected bike lanes in some areas where they are needed most.
+
+If the city believes that these areas would not benefit from protected bike lanes, even if cyclists *do* need protection in those areas, it would make sense why these areas are neglected. After all, the city has limited resources. It would make sense to put protected bike lanes not only where they know protection is needed, but where they know protected bike lanes will *work*. The analysis is designed to test whether the city does not build bike lanes in poor and black neighborhoods because they don't work, or if there is some other reason these areas don't have bike lanes. 
+
+The specific question answered by this analysis is whether poverty or black population share *moderates* the lane-coverage association. Moderation means that the estimated proportional change in casualties associated with additional lane coverage depends on the neighborhood characteristic. This will prove whether or not these poor and black neighborhoods would benefit from additional protected bike lanes, and whether the city is justified in not building them in these areas on the basis of efficacy.
+
+It's essential to answer this question because, if not strictly for the optimized allocation of city funds, *why is the city not building in these areas?*
+
+Acquiring government data is the first step.
+
+# Data Acquisition and Preparation
+
+The following code block is a script that downloads and caches all raw data used in the analysis. It does not perform any analysis. The script is designed to be run from the project root directory, and it will create a `data/raw/` folder to store the downloaded datasets. Each dataset is checked for expected columns and cached as an RDS file. If the RDS file already exists and `REFRESH` is set to `FALSE`, the script will load the cached version instead and not download the data again.
+
+For ease of reproducibility, all code and data sources used in the entire project are documented below. This individual analysis uses U.S. Census datasets, including the 5-Year ACS (2019-2023) and the LEHD LODES (2022) datasets for demographic information, as well as New York City Open Data portal datasets for NTA and bike route information. It also provides data later used to combine census tract and NTA level data. This uses all code below except for section 3 (Motor Vehicle Collisions). This is used in other parts of the project but not in this analysis. The code below is provided for completeness and includes commented explanations of each section. The following can also be found in the `01_pull_data.R` file in the original Github repo.
+
+```{r}
+# =============================================================================
+# 01_pull_data.R
+# Downloads every input and caches it in data/raw/. Nothing is analyzed here.
+# Run from the project folder (the folder holding this file). No API keys are
+# needed: NYC data come from the NYC Open Data portal, census data come from
+# the Census Bureau's public bulk files.
+#
+# Each pull loads its cached .rds if it exists, otherwise downloads and saves
+# it. Set REFRESH <- TRUE to force fresh downloads. Row counts are printed and
+# written to data/raw/pull_log.csv so results can be compared across machines.
+# =============================================================================
+
+# ---- Config -----------------------------------------------------------------
+CRASH_YEARS <- 2019:2024   # crash window pulled (analysis may use a subset)
+ACS_YEAR    <- 2023        # ACS 5-year release (2023 = survey years 2019-2023)
+LODES_YEAR  <- 2022        # LEHD LODES job counts (workplace area)
+REFRESH     <- FALSE       # TRUE re-downloads everything
+
+NYC_PORTAL   <- "https://data.cityofnewyork.us"
+NYC_COUNTIES <- c("005", "047", "061", "081", "085")  # Bronx, Brooklyn, Manhattan, Queens, Staten Island
+
+# ---- Packages ---------------------------------------------------------------
+pkgs <- c("here", "sf", "dplyr", "readr", "jsonlite")
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs)) install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+invisible(lapply(pkgs, library, character.only = TRUE))
+options(timeout = 1800)  # large census files can take a few minutes
+
+raw_dir <- here("data", "raw")
+for (d in c(raw_dir, here("data", "derived"), here("output"))) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Helpers ----------------------------------------------------------------
+
+# Check a portal dataset against its live metadata before downloading it:
+# the dataset ID must resolve to the expected name, and every column the
+# analysis uses must exist. Stops with a plain message if not.
+check_portal_dataset <- function(id, expected_name, needed_cols) {
+  meta <- tryCatch(fromJSON(sprintf("%s/api/views/%s.json", NYC_PORTAL, id)),
+                   error = function(e) stop("Could not reach NYC Open Data dataset ", id,
+                                            ". Check the internet connection or whether the ID has changed.", call. = FALSE))
+  if (!identical(meta$name, expected_name))
+    stop(sprintf("Dataset %s is now named '%s', expected '%s'. Confirm it is still the right dataset.",
+                 id, meta$name, expected_name), call. = FALSE)
+  absent <- setdiff(needed_cols, meta$columns$fieldName)
+  if (length(absent))
+    stop(sprintf("Dataset %s is missing column(s): %s", id, paste(absent, collapse = ", ")), call. = FALSE)
+  message("Verified: ", expected_name, " (", id, ")")
+}
+
+# Download a portal dataset in pages of 50,000 rows. Filters ($where) and
+# column choices ($select) run on the server, so only needed rows arrive.
+# fmt = "csv" returns a data frame, fmt = "geojson" returns an sf object.
+portal_get <- function(id, select = NULL, where = NULL, order = ":id", fmt = c("csv", "geojson")) {
+  fmt <- match.arg(fmt)
+  page_size <- 50000
+  pages <- list()
+  offset <- 0
+  repeat {
+    query <- c(`$select` = select, `$where` = where, `$order` = order,
+               `$limit` = page_size, `$offset` = offset)
+    url <- sprintf("%s/resource/%s.%s?%s", NYC_PORTAL, id, fmt,
+                   paste(names(query), vapply(query, URLencode, "", reserved = TRUE), sep = "=", collapse = "&"))
+    tmp <- tempfile(fileext = paste0(".", fmt))
+    # The portal occasionally times out on large pages, so retry a few times.
+    for (attempt in 1:4) {
+      ok <- tryCatch(download.file(url, tmp, quiet = TRUE, mode = "wb"), error = function(e) 1, warning = function(w) 1)
+      if (ok == 0) break
+      if (attempt == 4) stop("NYC Open Data request kept failing: ", url, call. = FALSE)
+      Sys.sleep(10 * attempt)
+    }
+    page <- if (fmt == "csv") read_csv(tmp, col_types = cols(.default = "c"), progress = FALSE)
+            else st_read(tmp, quiet = TRUE)
+    pages[[length(pages) + 1]] <- page
+    if (nrow(page) < page_size) break
+    offset <- offset + page_size
+  }
+  bind_rows(pages)
+}
+
+# Load from cache, or run the download code and cache the result.
+cached <- function(name, download_fn) {
+  path <- file.path(raw_dir, paste0(name, ".rds"))
+  if (file.exists(path) && !REFRESH) return(readRDS(path))
+  obj <- download_fn()
+  saveRDS(obj, path)
+  obj
+}
+
+pull_log <- list()
+log_rows <- function(name, n, note = "") {
+  message(sprintf("  %-22s %9s rows %s", name, format(n, big.mark = ","), note))
+  pull_log[[name]] <<- data.frame(dataset = name, rows = n, note = note, pulled = format(Sys.Date()))
+}
+
+# ---- 1. 2020 NTA boundaries (NYC Planning) ----------------------------------
+nta <- cached("nta_boundaries", function() {
+  check_portal_dataset("9nt8-h7nd", "2020 Neighborhood Tabulation Areas (NTAs)",
+                       c("nta2020", "ntaname", "ntatype", "boroname", "the_geom"))
+  portal_get("9nt8-h7nd", fmt = "geojson")
+})
+log_rows("nta_boundaries", nrow(nta))
+
+# ---- 2. Tract-to-NTA equivalency (NYC Planning) -----------------------------
+tract_nta <- cached("tract_nta_equiv", function() {
+  check_portal_dataset("hm78-6dwm", "2020 Census Tracts to 2020 NTAs and CDTAs Equivalency",
+                       c("geoid", "ntacode"))
+  portal_get("hm78-6dwm", select = "geoid, ntacode")
+})
+log_rows("tract_nta_equiv", nrow(tract_nta))
+
+# ---- 3. Motor Vehicle Collisions - Crashes (NYPD via NYC Open Data) --------
+# Server-side filter: crash window, and only crashes with at least one cyclist
+# or motorist injured or killed (the only crashes the analysis counts).
+# Weekday and hour filters are applied later in 02, so they can change without
+# re-downloading.
+crashes <- cached("crashes", function() {
+  check_portal_dataset("h9gi-nx95", "Motor Vehicle Collisions - Crashes",
+                       c("collision_id", "crash_date", "crash_time", "latitude", "longitude",
+                         "number_of_cyclist_injured", "number_of_cyclist_killed",
+                         "number_of_motorist_injured", "number_of_motorist_killed"))
+  # One request series per year keeps each query small enough for the server.
+  bind_rows(lapply(CRASH_YEARS, function(yr) {
+    message("  crashes ", yr, " ...")
+    where <- sprintf(paste(
+      "crash_date between '%d-01-01T00:00:00' and '%d-12-31T23:59:59' and",
+      "(number_of_cyclist_injured > 0 or number_of_cyclist_killed > 0 or",
+      "number_of_motorist_injured > 0 or number_of_motorist_killed > 0)"), yr, yr)
+    portal_get("h9gi-nx95", where = where, order = "collision_id", select = paste(
+      "collision_id, crash_date, crash_time, latitude, longitude,",
+      "number_of_cyclist_injured, number_of_cyclist_killed,",
+      "number_of_motorist_injured, number_of_motorist_killed"))
+  }))
+})
+lat <- suppressWarnings(as.numeric(crashes$latitude))
+no_coords <- sum(is.na(lat) | lat == 0)
+log_rows("crashes", nrow(crashes),
+         sprintf("(%s lack coordinates and will be dropped in 02)", format(no_coords, big.mark = ",")))
+
+# ---- 4. NYC DOT bike routes -------------------------------------------------
+# All segments are pulled, current and retired, so 02 can rebuild the network
+# as it stood on any date. Protected segments are picked out in 02.
+bike <- cached("bike_routes", function() {
+  check_portal_dataset("mzxg-pwib", "New York City Bike Routes",
+                       c("the_geom", "status", "facilitycl", "ft_facilit", "tf_facilit",
+                         "ft2facilit", "tf2facilit", "onoffst", "instdate", "ret_date"))
+  portal_get("mzxg-pwib", fmt = "geojson", select = paste(
+    "the_geom, segmentid, status, facilitycl, ft_facilit, tf_facilit,",
+    "ft2facilit, tf2facilit, onoffst, instdate, ret_date"))
+})
+log_rows("bike_routes", nrow(bike))
+message("  Facility class counts (I = off-street path, II = lane, III = route, L = link):")
+print(table(facility_class = bike$facilitycl, useNA = "ifany"))
+message("  Direction-level facility types (a segment is 'protected' in 02 if any is 'Protected'):")
+print(sort(table(c(bike$ft_facilit, bike$tf_facilit), useNA = "ifany"), decreasing = TRUE))
+
+# ---- 5. Street centerline (NYC Planning / DoITT CSCL) -----------------------
+# Only ordinary streets (rw_type = 1) are kept, server side. Highways, ramps,
+# bridges, tunnels, paths, and driveways are excluded from street km.
+streets <- cached("street_centerline", function() {
+  check_portal_dataset("inkn-q76z", "Centerline", c("the_geom", "rw_type", "physicalid"))
+  portal_get("inkn-q76z", fmt = "geojson", select = "the_geom, physicalid, rw_type",
+             where = "rw_type = '1'")
+})
+log_rows("street_centerline", nrow(streets))
+
+# ---- 6. ACS 5-year tract data (Census Bureau bulk summary files) -----------
+# The Census API now requires a key, so this reads the public table-based
+# summary files instead. Each file covers the whole country (40-120 MB); only
+# NYC tracts are kept. Tables and cells used:
+#   B01003_E001  total population
+#   B08301_E001  workers 16+, B08301_E018 workers who bike to work
+#   B03002_E001  total, _E004 non-Hispanic Black, _E012 Hispanic or Latino
+#   C17002_E001  poverty universe, _E002 + _E003 income below the poverty line
+#   B23025_E004  employed civilians 16+
+acs <- cached("acs_tracts", function() {
+  cells <- list(b01003 = "B01003_E001",
+                b08301 = c("B08301_E001", "B08301_E018"),
+                b03002 = c("B03002_E001", "B03002_E004", "B03002_E012"),
+                c17002 = c("C17002_E001", "C17002_E002", "C17002_E003"),
+                b23025 = "B23025_E004")
+  nyc_tract_ids <- paste0("1400000US36", NYC_COUNTIES)
+  tabs <- lapply(names(cells), function(tab) {
+    url <- sprintf("https://www2.census.gov/programs-surveys/acs/summary_file/%d/table-based-SF/data/5YRData/acsdt5y%d-%s.dat",
+                   ACS_YEAR, ACS_YEAR, tab)
+    message("  downloading ACS table ", toupper(tab), " ...")
+    tmp <- tempfile(fileext = ".dat")
+    ok <- tryCatch(download.file(url, tmp, quiet = TRUE, mode = "wb"), error = function(e) 1)
+    if (ok != 0) stop("Could not download ", url, ". Check ACS_YEAR; the Census file layout may have changed.", call. = FALSE)
+    d <- read_delim(tmp, delim = "|", col_types = cols(.default = "c"), progress = FALSE)
+    unlink(tmp)
+    absent <- setdiff(cells[[tab]], names(d))
+    if (length(absent)) stop("ACS table ", tab, " lacks column(s): ", paste(absent, collapse = ", "), call. = FALSE)
+    d |>
+      filter(substr(GEO_ID, 1, 14) %in% nyc_tract_ids) |>
+      transmute(geoid = sub("^1400000US", "", GEO_ID), across(all_of(cells[[tab]]), as.numeric))
+  })
+  Reduce(function(a, b) full_join(a, b, by = "geoid"), tabs)
+})
+log_rows("acs_tracts", nrow(acs))
+
+# ---- 7. LEHD LODES jobs by workplace tract ----------------------------------
+# Workplace Area Characteristics, all jobs (S000, JT00). Block counts are
+# summed to tracts (first 11 digits of the block code), NYC counties only.
+lodes <- cached("lodes_tracts", function() {
+  url <- sprintf("https://lehd.ces.census.gov/data/lodes/LODES8/ny/wac/ny_wac_S000_JT00_%d.csv.gz", LODES_YEAR)
+  tmp <- tempfile(fileext = ".csv.gz")
+  ok <- tryCatch(download.file(url, tmp, quiet = TRUE, mode = "wb"), error = function(e) 1)
+  if (ok != 0) stop("Could not download ", url, ". Check LODES_YEAR.", call. = FALSE)
+  read_csv(tmp, col_types = cols(w_geocode = "c", C000 = "d", .default = "-"), progress = FALSE) |>
+    mutate(geoid = substr(w_geocode, 1, 11)) |>
+    filter(substr(geoid, 3, 5) %in% NYC_COUNTIES) |>
+    group_by(geoid) |>
+    summarise(jobs = sum(C000), .groups = "drop")
+})
+log_rows("lodes_tracts", nrow(lodes))
+
+# ---- Save the pull log -------------------------------------------------------
+log_df <- bind_rows(pull_log) |>
+  mutate(crash_years = paste(range(CRASH_YEARS), collapse = "-"), acs_year = ACS_YEAR, lodes_year = LODES_YEAR)
+write_csv(log_df, file.path(raw_dir, "pull_log.csv"))
+message("Done. Row counts saved to data/raw/pull_log.csv")
+```
+
+
+## Data Cleaning and Creation of Combined Datasets
+
+Data cleaning and preparation steps are performed in section 1 of the `02_analysis.R` script. This script reads the raw data files downloaded in the previous step, processes them to create a clean dataset suitable for analysis, and saves the cleaned dataset as `nta_analysis.rds`. Code is added at the end to ensure `03_report.R` can run later in the project.
+
+The config section creates variables to ensure the analysis uses the same years and settings as the data pull.
+
+The code then creates a single data frame, `nta_d`, with one row per NTA. This data frame includes the base NTA data included in the original download and adds the percent and z scores of the impoverished and black residents needed for this analysis. It also includes some variables that act as proxies for data that is needed for this analysis but not directly available, such as the daytime population and the number of cyclist and motorist casualties.
+
+For this analysis, we use (total population - residents + jobs) as a proxy for the daytime population. This is a rough approximation of the number of people present in each NTA during the day, which is relevant for understanding cycling risks. The analysis also filters out NTAs that are non-residential or have a daytime population below a specified threshold (<5000). Importantly, we use the ACS estimate for the number of people that bike to work to measure cycling activity, which excludes delivery drivers, recreational cyclists, and those who live outside the NTA.
+
+Each caveat and judgment call is documented with a comment leading with "JUDGMENT NOTE:"
+
+All code is required for this analysis because the model uses objects created in previous analyses.
+
+```{r}
+#| label: Creating nta_analysis Dataset
+# =============================================================================
+# 02_analysis.R
+# Protected bike lanes, cyclist casualties, and coverage gaps across NYC
+# neighborhoods (2020 Neighborhood Tabulation Areas, "NTAs").
+#
+# Reads only from data/raw/ (made by 01_pull_data.R)
+#
+# ---- Config -----------------------------------------------------------------
+CRASH_YEARS     <- 2019:2024  # must lie inside the window pulled by 01
+ACS_YEAR        <- 2023       # must match 01 (checked below)
+LODES_YEAR      <- 2022       # must match 01 (checked below)
+DAY_START_HOUR  <- 6          # daytime = 6:00 ...
+DAY_END_HOUR    <- 19         # ... up to 18:59 (19:00 is excluded)
+WEEKDAYS_ONLY   <- TRUE       # Monday-Friday only
+MIN_DAYTIME_POP <- 5000       # NTAs with fewer daytime people are dropped
+LANE_ASOF       <- as.Date("2021-12-31")  # lane network as it stood on this date (middle of crash window)
+COVERAGE_AXIS   <- "gap"      # map categories: "gap" = coverage vs. need benchmark (Model 3a), "raw" = raw coverage
+
+# ---- Packages ---------------------------------------------------------------
+pkgs <- c("here", "sf", "dplyr", "tidyr", "readr", "ggplot2", "patchwork", "marginaleffects", "MASS")
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs)) install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+invisible(lapply(setdiff(pkgs, "MASS"), library, character.only = TRUE))  # MASS is called as MASS::glm.nb so it does not mask dplyr::select
+
+raw     <- function(f) here("data", "raw", f)
+derived <- function(f) here("data", "derived", f)
+out     <- function(f) here("output", f)
+for (d in c(here("data", "derived"), here("output"))) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+if (!file.exists(raw("pull_log.csv"))) stop("Run 01_pull_data.R first.", call. = FALSE)
+pull_log <- read_csv(raw("pull_log.csv"), show_col_types = FALSE)
+if (pull_log$acs_year[1] != ACS_YEAR || pull_log$lodes_year[1] != LODES_YEAR)
+  stop("ACS_YEAR or LODES_YEAR here differs from the years pulled in 01_pull_data.R.", call. = FALSE)
+
+# Significance stars used in every table: * p < .05, ** p < .01, *** p < .001.
+stars <- function(p) cut(p, c(-Inf, .001, .01, .05, Inf), labels = c("***", "**", "*", ""), right = FALSE) |> as.character()
+
+NYC_CRS <- 2263  # NY State Plane Long Island, US feet: measures lengths correctly in NYC
+
+
+# =============================================================================
+# Section 1: Build the NTA data frame
+# One row per NTA with casualties, lane coverage, and census measures.
+# =============================================================================
+
+nta <- readRDS(raw("nta_boundaries.rds")) |>
+  st_transform(NYC_CRS) |>
+  dplyr::select(nta2020, ntaname, ntatype, borough = boroname)
+
+# -- Census measures: tracts summed to NTAs, then turned into percentages ----
+# Counts are summed first and percentages computed after, so large tracts
+# weigh more than small ones (averaging tract percentages would not).
+tract_nta <- readRDS(raw("tract_nta_equiv.rds"))
+acs       <- readRDS(raw("acs_tracts.rds"))
+lodes     <- readRDS(raw("lodes_tracts.rds"))
+
+census_nta <- tract_nta |>
+  left_join(acs, by = "geoid") |>
+  left_join(lodes, by = "geoid") |>
+  mutate(jobs = coalesce(jobs, 0)) |>  # tracts with no LODES record have no jobs
+  group_by(nta2020 = ntacode) |>
+  summarise(across(where(is.numeric), \(x) sum(x, na.rm = TRUE)), .groups = "drop") |>
+  transmute(
+    nta2020,
+    residents        = B01003_E001,
+    pct_black        = 100 * B03002_E004 / B03002_E001,  # non-Hispanic Black
+    pct_hispanic     = 100 * B03002_E012 / B03002_E001,
+    poverty          = 100 * (C17002_E002 + C17002_E003) / C17002_E001,
+    # Bike commuters: ACS survey ESTIMATE (not a census count) of the share of
+    # workers living here whose usual way to work is by bicycle. It misses
+    # delivery riders counted under other modes, non-work and recreational
+    # riding, and riders who live elsewhere; small counts carry wide margins
+    # of error. A rough proxy for local cycling, not a measure of exposure.
+    bike_commute_pct = 100 * B08301_E018 / B08301_E001,
+    employed         = B23025_E004,
+    jobs,
+    # JUDGMENT NOTE: daytime population = residents - employed residents + jobs.
+    # It counts workers, not tourists or shoppers. The alternative, residents
+    # only, would make Midtown look extreme because few people live there.
+    daytime_pop      = residents - employed + jobs
+  )
+
+# -- Crashes: weekday daytime, assigned to NTAs by point in polygon ----------
+crashes <- readRDS(raw("crashes.rds")) |>
+  mutate(
+    date      = as.Date(substr(crash_date, 1, 10)),
+    hour      = as.integer(sub(":.*", "", crash_time)),
+    weekday   = as.integer(format(date, "%u")) <= 5,  # %u: 1 = Monday ... 7 = Sunday
+    lat       = as.numeric(latitude),
+    lon       = as.numeric(longitude),
+    across(starts_with("number_of_"), as.numeric),
+    cyclist_cas  = number_of_cyclist_injured + number_of_cyclist_killed,
+    # JUDGMENT NOTE: motorist casualties come only from crashes with no cyclist
+    # casualty, so no crash is counted on both sides. Including shared crashes
+    # would slightly raise motorist counts where cycling crashes are common.
+    motorist_cas = if_else(cyclist_cas == 0, number_of_motorist_injured + number_of_motorist_killed, 0)
+  ) |>
+  filter(as.integer(format(date, "%Y")) %in% CRASH_YEARS,
+         hour >= DAY_START_HOUR, hour < DAY_END_HOUR,
+         weekday | !WEEKDAYS_ONLY)
+
+has_coords <- !is.na(crashes$lat) & crashes$lat != 0
+message(sprintf("Weekday daytime crashes in window: %s; dropped for missing coordinates: %s",
+                format(nrow(crashes), big.mark = ","), format(sum(!has_coords), big.mark = ",")))
+
+crash_nta <- crashes[has_coords, ] |>
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) |>
+  st_transform(NYC_CRS) |>
+  st_join(nta["nta2020"], join = st_within)
+message(sprintf("Crashes with coordinates outside every NTA (bad geocodes): %s",
+                format(sum(is.na(crash_nta$nta2020)), big.mark = ",")))
+
+crash_counts <- crash_nta |>
+  st_drop_geometry() |>
+  filter(!is.na(nta2020)) |>
+  group_by(nta2020) |>
+  summarise(casualties = sum(cyclist_cas), motorist_casualties = sum(motorist_cas), .groups = "drop")
+
+# -- Protected lanes and street km -------------------------------------------
+# A segment counts as protected if any of its direction fields says
+# "Protected". This includes on-street protected lanes and off-street
+# greenways (class I paths); it excludes painted lanes, sharrows, and signed
+# routes.
+# JUDGMENT NOTE: the network is fixed at LANE_ASOF, the middle of the crash
+# window. Using today's network instead would credit lanes built after most
+# of the crashes happened.
+bike <- readRDS(raw("bike_routes.rds")) |>
+  st_transform(NYC_CRS) |>
+  mutate(instdate = as.Date(substr(instdate, 1, 10)),
+         ret_date = as.Date(substr(ret_date, 1, 10)))
+is_protected <- with(st_drop_geometry(bike),
+  coalesce(ft_facilit == "Protected", FALSE) | coalesce(tf_facilit == "Protected", FALSE) |
+  coalesce(ft2facilit == "Protected", FALSE) | coalesce(tf2facilit == "Protected", FALSE))
+in_place <- with(bike, !is.na(instdate) & instdate <= LANE_ASOF & (is.na(ret_date) | ret_date > LANE_ASOF))
+message(sprintf("Protected segments in place on %s: %s of %s segments",
+                LANE_ASOF, format(sum(is_protected & in_place), big.mark = ","), format(nrow(bike), big.mark = ",")))
+
+# Cut lines at NTA borders and sum the length falling in each NTA (feet -> km).
+km_by_nta <- function(lines, name) {
+  pieces <- st_intersection(st_sf(geometry = st_geometry(lines)), nta["nta2020"])
+  pieces |>
+    st_drop_geometry() |>
+    mutate(km = as.numeric(st_length(pieces)) * 0.0003048) |>
+    group_by(nta2020) |>
+    summarise("{name}" := sum(km), .groups = "drop")
+}
+lane_km   <- km_by_nta(bike[is_protected & in_place, ], "protected_km")
+street_km <- km_by_nta(readRDS(raw("street_centerline.rds")) |> st_transform(NYC_CRS), "street_km")
+
+# -- Assemble, drop non-residential and small NTAs ---------------------------
+nta_all <- nta |>
+  left_join(census_nta, by = "nta2020") |>
+  left_join(crash_counts, by = "nta2020") |>
+  left_join(lane_km, by = "nta2020") |>
+  left_join(street_km, by = "nta2020") |>
+  mutate(across(c(casualties, motorist_casualties, protected_km), \(x) coalesce(x, 0)),
+         # Lane coverage = protected km as a share of street km, in percent.
+         # Off-street greenways can push this past 100 in a few waterfront NTAs,
+         # so it is capped at 100.
+         coverage_pct = pmin(100 * protected_km / street_km, 100))
+
+# NTA type codes (NYC Planning): 0 = residential; 5-9 = Rikers Island,
+# special areas (e.g., United Nations, rail yards), cemeteries, airports, parks.
+drop_type <- nta_all$ntatype != "0"
+drop_pop  <- !drop_type & (is.na(nta_all$daytime_pop) | nta_all$daytime_pop < MIN_DAYTIME_POP)
+message("Dropped as parks, cemeteries, airports, or other non-residential areas (", sum(drop_type), "):\n  ",
+        paste(nta_all$ntaname[drop_type], collapse = "; "))
+message("Dropped for daytime population below ", MIN_DAYTIME_POP, " (", sum(drop_pop), "): ",
+        paste(nta_all$ntaname[drop_pop], collapse = "; "))
+
+nta_d <- nta_all |>
+  filter(!drop_type, !drop_pop) |>
+  mutate(
+    borough     = factor(borough),
+    lane10      = coverage_pct / 10,  # coverage in units of 10 percentage points
+    # Standardized (z-score) versions: 1 unit = 1 standard deviation across NTAs.
+    # Raw versions are kept for tables.
+    z_poverty   = as.numeric(scale(poverty)),
+    z_black     = as.numeric(scale(pct_black)),
+    z_hispanic  = as.numeric(scale(pct_hispanic)),
+    need        = 1000 * casualties / daytime_pop,           # cyclist casualties per 1,000 daytime population
+    motorist_rate = 1000 * motorist_casualties / daytime_pop # same, for motorists
+  )
+
+stopifnot(!anyNA(st_drop_geometry(nta_d)[c("casualties", "coverage_pct", "poverty", "pct_black",
+                                            "pct_hispanic", "bike_commute_pct", "street_km", "daytime_pop")]))
+saveRDS(nta_d, derived("nta_analysis.rds"))
+# Settings used, so the report (03_report.R) describes the measures accurately.
+saveRDS(list(crash_years = CRASH_YEARS, day_start = DAY_START_HOUR, day_end = DAY_END_HOUR,
+             weekdays_only = WEEKDAYS_ONLY, min_daytime_pop = MIN_DAYTIME_POP, lane_asof = LANE_ASOF,
+             acs_year = ACS_YEAR, lodes_year = LODES_YEAR), derived("settings.rds"))
+saveRDS(nta_all |> mutate(analyzed = nta2020 %in% nta_d$nta2020) |> dplyr::select(nta2020, ntaname, analyzed),
+        derived("nta_all_boundaries.rds"))
+
+message(sprintf(paste0("\nAnalysis sample: %d NTAs | %s cyclist casualties | %d NTAs with zero casualties | ",
+                       "%d NTAs with zero protected lanes"),
+                nrow(nta_d), format(sum(nta_d$casualties), big.mark = ","),
+                sum(nta_d$casualties == 0), sum(nta_d$protected_km == 0)))
+
+```
+
+
+
+## Quality checks
+
+Before moving forward, we perform a check to ensure the output makes sense.
+
+```{r}
+#| label: tbl-quality
+#| tbl-cap: "Completeness and observed ranges of variables used in the interaction analysis"
+vars <- c("lane10", "z_poverty", "z_black", "poverty", "pct_black", "daytime_pop")
+stopifnot(all(vars %in% names(nta_d)))
+nta_d |>
+  sf::st_drop_geometry() |>
+  dplyr::select(dplyr::all_of(vars)) |>
+  summarise(across(everything(), list(
+    missing = ~sum(is.na(.x)),
+    minimum = ~if (all(is.na(.x))) NA_real_ else min(.x, na.rm = TRUE),
+    maximum = ~if (all(is.na(.x))) NA_real_ else max(.x, na.rm = TRUE)
+  ))) |>
+  pivot_longer(everything(), names_to = c("variable", ".value"),
+               names_pattern = "^(.*)_(missing|minimum|maximum)$") |>
+  gt() |> fmt_number(columns = c(minimum, maximum), decimals = 2)
+```
+
+We can see that population is positive for a log exposure offset, and results for other variables are plausible.
+
+# Exploratory Data Analysis
+
+## Neighborhood distributions
+
+Before fitting interactions, the distributions of lane coverage, poverty, and racial composition help establish which neighborhood profiles are common enough to support meaningful comparisons. In particular, a skewed black population share makes the observed 10th, 50th, and 90th percentiles more interpretable than arbitrarily selecting values one standard deviation above and below the mean. The code below generates graphs of the distributions and marks the 10th, 50th, and 90th percentiles.
+
+```{r}
+#| label: fig-distributions
+#| fig-cap: "Distributions of protected lane coverage and neighborhood characteristics across NTAs"
+#| fig-width: 10
+#| fig-height: 3.5
+nta_d |>
+  sf::st_drop_geometry() |>
+  transmute(
+    `Protected lane coverage (%)` = 10 * lane10,
+    `Poverty (raw scale)` = poverty,
+    `Black population share (raw scale)` = pct_black
+  ) |>
+  pivot_longer(everything()) |>
+  group_by(name) |>
+  mutate(
+    p10 = quantile(value, 0.10, na.rm = TRUE),
+    p50 = quantile(value, 0.50, na.rm = TRUE),
+    p90 = quantile(value, 0.90, na.rm = TRUE)
+  ) |>
+  ungroup() |>
+  ggplot(aes(x = value)) +
+  geom_histogram(
+    bins = 25,
+    fill = "#2b6c8a",
+    color = "white"
+  ) +
+  geom_vline(
+    aes(xintercept = p10),
+    color = "orange",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    aes(xintercept = p50),
+    color = "red",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    aes(xintercept = p90),
+    color = "darkgreen",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  facet_wrap(~name, scales = "free", nrow = 1) +
+  labs(
+    x = NULL,
+    y = "NTAs",
+    caption = "Orange = 10th percentile | Red = Median | Green = 90th percentile"
+  ) +
+  theme_minimal(base_size = 11)
+```
+Above, we can see that the distributions of poverty and Black population share are skewed, with a long tail toward higher values. This suggests that the median and percentiles provide a more meaningful summary of the data than the mean. The distribution of protected lane coverage is also right-skewed, indicating that most NTAs have low coverage.
+
+## Correlation of neighborhood moderators
+
+Poverty and Black population share are analyzed in separate interaction specifications because there is a fairly strong correlation between them. Correlation may make it difficult to estimate the two moderation effects precisely in a combined model. We can check that with the following code.
+
+```{r}
+#| label: tbl-moderator-correlation
+#| tbl-cap: "Pearson correlation between poverty and Black population share"
+tibble::tibble(
+  Comparison = "Poverty and Black population share",
+  Correlation = cor(nta_d$poverty, nta_d$pct_black, use = "complete.obs")
+) |> gt() |> fmt_number(columns = Correlation, decimals = 3)
+```
+
+A correlation of 0.258 indicates a moderate positive relationship between poverty and Black population across NTAs. This suggests that while they are related, they are not so highly correlated as to prevent separate analysis of their interaction effects with protected lane coverage.
+
+# Statistical Analysis
+This section describes the statistical models used to analyze the relationship between protected lane coverage and cyclist casualties, while accounting for neighborhood characteristics. The section includes a baseline model for predicting casualties and explores the interaction effects of poverty and Black population share on this relationship.
+
+## The Baseline Model
+
+The following code details the baseline negative binomial regression model used to analyze cyclist casualties. The model includes protected lane coverage, poverty, and Black population share as predictors, along with an offset for daytime population to account for exposure. Comments are included to explain the interpretation of coefficients and the rationale for model choices.
+
+```{r}
+# =============================================================================
+# Model 1, casualties (negative binomial)
+# =============================================================================
+
+nta_d <- readRDS(derived("nta_analysis.rds")) |> st_drop_geometry()
+
+# HOW TO READ THIS: casualties are counts, so the model is a negative binomial
+# regression (like a Poisson model, but it allows counts to vary more than a
+# Poisson would). The offset, log(daytime population), turns it into a model
+# of casualties per daytime person. exp(coefficient) is a rate ratio:
+# 1.10 means a 10% higher casualty rate for a one-unit increase, 0.90 means
+# 10% lower, 1.00 means no difference. One unit of lane coverage is 10
+# percentage points; one unit of the z variables is one standard deviation.
+#
+# JUDGMENT NOTE: the lane coefficient may be null or positive, because lanes
+# get built where cycling and crashes are already high. A single cross-section
+# cannot separate that from any protective effect, so treat it as an
+# association, not the effect of building lanes.
+# JUDGMENT NOTE: no borough fixed effects. With them, estimates would compare
+# NTAs only within the same borough, removing citywide differences (e.g.,
+# Manhattan vs. Staten Island) that are part of the pattern of interest.
+f_model1 <- casualties ~ lane10 + z_poverty + z_black + z_hispanic + bike_commute_pct +
+  log(street_km) + offset(log(daytime_pop))
+model1 <- MASS::glm.nb(f_model1, data = nta_d)
+
+# Sensitivity: add the motorist casualty rate, logged because it is skewed
+# (log(1 + rate) so an NTA with no motorist casualties stays in). It soaks up
+# general traffic danger, so the remaining coefficients describe cyclist risk
+# beyond what motor traffic alone would predict.
+model1_sens <- MASS::glm.nb(update(f_model1, . ~ . + log1p(motorist_rate)), data = nta_d)
+
+# Rate ratio table with 95% confidence intervals (Wald).
+ratio_table <- function(model, label, exp_name = "rate_ratio") {
+  est <- coef(model); se <- sqrt(diag(vcov(model)))
+  tibble(term = names(est), model = label,
+         !!exp_name := exp(est), ci_low = exp(est - 1.96 * se), ci_high = exp(est + 1.96 * se),
+         p = 2 * pnorm(-abs(est / se))) |>
+    filter(term != "(Intercept)")
+}
+term_labels <- c(lane10 = "Protected lane coverage (per 10 points)", z_poverty = "Poverty rate (z)",
+                 z_black = "% Black (z)", z_hispanic = "% Hispanic (z)",
+                 bike_commute_pct = "Bike commuters (% of workers)", `log(street_km)` = "Street km (log)",
+                 `log1p(motorist_rate)` = "Motorist casualty rate (log)")
+table1 <- bind_rows(ratio_table(model1, "Model 1"), ratio_table(model1_sens, "Model 1 + motorist rate")) |>
+  mutate(term = term_labels[term],
+         cell = sprintf("%.2f%s (%.2f, %.2f)", rate_ratio, stars(p), ci_low, ci_high)) |>
+  dplyr::select(term, model, cell) |>
+  pivot_wider(names_from = model, values_from = cell)
+
+saveRDS(list(model1 = model1, model1_sens = model1_sens), derived("models_section2.rds"))
+write_csv(table1, out("table1_rate_ratios.csv"))
+print(table1, n = Inf)
+
+```
+
+
+## Why a negative binomial baseline?
+
+Cyclist casualties are nonnegative integer counts. Poisson regression models such outcomes but assumes equality of conditional mean and variance. Negative binomial regression allows the conditional variance to exceed the mean, using the variance function $$\operatorname{Var}(Y_i\mid X_i)=\mu_i+\mu_i^2/\theta$$ This flexibility is relevant if casualty counts remain overdispersed after accounting for predictors.
+
+```{r}
+#| label: dispersion-check
+#| tbl-cap: "Poisson dispersion diagnostic and count-model comparison"
+# 
+# Reuse the exact fitted model matrix and outcome rather than re-evaluating
+# transformed formula variables such as log(street_km).
+# This avoids accidentally finding a similarly named data frame in the environment.
+X <- stats::model.matrix(model1)
+y <- if (!is.null(model1$y)) model1$y else stats::model.response(model.frame(model1))
+model_offset <- model1$offset
+if (is.null(model_offset)) model_offset <- rep(0, length(y))
+stopifnot(nrow(X) == length(y), length(model_offset) == length(y))
+model_pois <- stats::glm(y ~ X - 1 + offset(model_offset), family = poisson(link = "log"))
+phi <- sum(residuals(model_pois, type = "pearson")^2) / df.residual(model_pois)
+tibble::tibble(
+  Diagnostic = c("Poisson Pearson dispersion", "Poisson AIC", "Negative binomial AIC"),
+  Value = c(phi, AIC(model_pois), AIC(model1))
+) |> gt() |> fmt_number(columns = Value, decimals = 2)
+```
+
+A Pearson dispersion statistic appreciably above one suggests overdispersion, while AIC compares relative fit on the same observations. While not a formal test, a Pearson dispersion value of 15.52 and a significantly lower AIC for the negative binomial model indicates better fit than the Poisson alternative.
+
+## Baseline controls and exposure
+
+The earlier model reportedly controls for total biking percentage, logarithmic street length, and an offset for log daytime population. Biking percentage is a proxy for cyclist activity, which may influence both casualty counts and the distribution of protected lanes. Log street length adjusts flexibly for the scale of the local street network. The population offset fixes the coefficient on log daytime population at one and therefore models counts relative to this exposure. Unlike a predictor, the offset's coefficient is not estimated.
+
+## Interaction model specification
+
+For NTA $i$, let $Y_i$ be casualties, $L_i$ be lane coverage in ten-percentage-point units, $Z_i$ be standardized poverty or Black population share, and $\mathbf{C}_i$ be the baseline controls. The interaction model is
+
+$$
+\log(\mu_i) = \beta_0 + \beta_L L_i + \beta_Z Z_i + \beta_{LZ}L_iZ_i + \boldsymbol{\gamma}^{\mathsf T}\mathbf{C}_i + \log(D_i),
+$$
+
+where $D_i$ denotes daytime population **if** the baseline model includes its log offset. Holding other predictors constant, the rate ratio for ten more percentage points of lane coverage is
+
+$$
+RR(z)=\exp(\beta_L+\beta_{LZ}z).
+$$
+
+The interaction coefficient $\beta_{LZ}$ measures how the *log lane rate ratio* changes with the moderator. A positive interaction makes the lane association more positive as the moderator rises; a negative interaction makes it more negative.
+
+```{r}
+#| label: fit-interactions
+# Check that the baseline already includes the moderator main effects.
+interaction_models <- list(
+  z_poverty = MASS::glm.nb(update(formula(model1), . ~ . + lane10:z_poverty), data = nta_d),
+  z_black = MASS::glm.nb(update(formula(model1), . ~ . + lane10:z_black), data = nta_d)
+)
+```
+
+## Interaction estimates
+
+```{r}
+#| label: tbl-interaction-estimates
+#| tbl-cap: "Interaction coefficients and multiplicative changes in lane rate ratios"
+interaction_results <- lapply(names(interaction_models), function(m) {
+  co <- summary(interaction_models[[m]])$coefficients
+  term <- grep(paste0("^(lane10:", m, "|", m, ":lane10)$"), rownames(co), value = TRUE)
+  if (length(term) != 1) stop("Interaction term not found: ", m)
+  tibble(Moderator = m, Coefficient = co[term, "Estimate"],
+         `Exp(coefficient)` = exp(co[term, "Estimate"]),
+         `p-value` = co[term, "Pr(>|z|)"],
+         `Model N` = nobs(interaction_models[[m]]))
+}) |> bind_rows()
+interaction_results |> gt() |>
+  fmt_number(columns = c(Coefficient, `Exp(coefficient)`, `p-value`), decimals = 3)
+```
+
+The null hypothesis for each model is $H_0:\beta_{LZ}=0$. The exponentiated interaction coefficient describes the multiplicative change in the *lane rate ratio* per one-standard-deviation increase in the moderator.
+
+## Conditional predictions and rate ratios
+
+The code evaluates lane coverage from zero to its 95th percentile, with the moderator at its 10th, 50th, and 90th percentiles. A second grid spans the moderator's 5th to 95th percentiles to calculate conditional rate ratios.
+
+```{r}
+#| label: build-predictions
+lane_grid <- seq(0, unname(quantile(nta_d$lane10, .95, na.rm = TRUE)), length.out = 40)
+make_tables <- function(model, moderator) {
+  mod_grid <- seq(unname(quantile(nta_d[[moderator]], .05, na.rm = TRUE)),
+                  unname(quantile(nta_d[[moderator]], .95, na.rm = TRUE)), length.out = 40)
+  mod_levels <- unname(quantile(nta_d[[moderator]], c(.10, .50, .90), na.rm = TRUE))
+  grid_pred <- do.call(marginaleffects::datagrid,
+    c(list(model = model, lane10 = lane_grid, daytime_pop = 1000),
+      setNames(list(mod_levels), moderator)))
+  grid_cmp <- do.call(marginaleffects::datagrid,
+    c(list(model = model, daytime_pop = 1000),
+      setNames(list(mod_grid), moderator)))
+  raw_var <- c(z_poverty = "poverty", z_black = "pct_black")[[moderator]]
+  co <- summary(model)$coefficients
+  term <- grep(paste0("^(lane10:", moderator, "|", moderator, ":lane10)$"), rownames(co), value = TRUE)
+  list(
+    predictions = marginaleffects::predictions(model, newdata = grid_pred) |>
+      as_tibble() |>
+      transmute(moderator_z = .data[[moderator]], coverage_pct = 10 * lane10,
+                estimate, conf.low, conf.high),
+    lane_effect = marginaleffects::comparisons(model, variables = list(lane10 = 1),
+      comparison = "ratio", newdata = grid_cmp) |>
+      as_tibble() |>
+      transmute(moderator_z = .data[[moderator]], estimate, conf.low, conf.high),
+    mod_levels = mod_levels,
+    p_interaction = co[term, "Pr(>|z|)"],
+    raw_mean = mean(nta_d[[raw_var]], na.rm = TRUE),
+    raw_sd = sd(nta_d[[raw_var]], na.rm = TRUE),
+    n_model = nobs(model)
+  )
+}
+interaction_tables <- lapply(names(interaction_models), function(m)
+  make_tables(interaction_models[[m]], m)) |>
+  setNames(names(interaction_models))
+```
+
+## Visualizing effect modification
+
+Panel A displays fitted casualty counts across lane coverage for low, median, and high moderator values. Its curves reflect both baseline predicted counts and moderation. Panel B more directly depicts moderation by showing the conditional rate ratio for an additional ten percentage points of lane coverage. A rate ratio of one represents no modeled lane association; a horizontal curve represents no multiplicative interaction. Confidence bands convey uncertainty and should be considered alongside the interaction p-value.
+
+```{r}
+#| label: plotting-function
+plot_interaction <- function(tab, moderator_label) {
+  raw_axis <- sec_axis(~ tab$raw_mean + tab$raw_sd * .,
+                       name = paste(moderator_label, "(raw scale)"))
+  level_labels <- sprintf(c("10th pct (%.1f)", "Median (%.1f)", "90th pct (%.1f)"),
+    tab$raw_mean + tab$raw_sd * tab$mod_levels)
+  pred <- tab$predictions |>
+    mutate(level = factor(match(moderator_z, tab$mod_levels),
+                          levels = 1:3, labels = level_labels))
+  pA <- ggplot(pred, aes(coverage_pct, estimate, colour = level, fill = level)) +
+    geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = .12, colour = NA) +
+    geom_line(linewidth = .9) +
+    scale_colour_manual(values = c("#9ecae1", "#4292c6", "#08306b"),
+                        aesthetics = c("colour", "fill")) +
+    labs(x = "Protected lane coverage (% of street km)",
+         y = "Predicted cyclist casualties", colour = moderator_label,
+         fill = moderator_label, title = "A. Predicted casualties") +
+    theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+  pB <- ggplot(tab$lane_effect, aes(moderator_z, estimate)) +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+    geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = .2, fill = "grey40") +
+    geom_line(linewidth = .9) +
+    scale_x_continuous(sec.axis = raw_axis) +
+    labs(x = paste(moderator_label, "(z-score)"),
+         y = "Rate ratio for +10 percentage points",
+         title = "B. Conditional lane association") +
+    theme_minimal(base_size = 11)
+  (pA | pB) + plot_annotation(
+    title = paste("Protected lane coverage ×", moderator_label),
+    subtitle = sprintf("Interaction p = %.3f (negative binomial, n = %d NTAs)",
+                       tab$p_interaction, tab$n_model))
+}
+```
+
+### Poverty interaction
+
+```{r}
+#| label: fig-poverty-interaction
+#| fig-cap: "Predicted cyclist casualties and conditional lane rate ratios across poverty levels; shaded bands show 95% confidence intervals"
+#| fig-width: 11
+#| fig-height: 5.2
+plot_interaction(interaction_tables$z_poverty, "Poverty rate")
+```
+ A p-value of 0.847 indicates that the interaction between protected lane coverage and poverty is not statistically significant at conventional levels. The conditional rate ratios for low, median, and high poverty levels are close to 1, suggesting that the association between lane coverage and cyclist casualties does not vary meaningfully across different poverty levels.
+
+### Racial composition interaction
+
+```{r}
+#| label: fig-black-interaction
+#| fig-cap: "Predicted cyclist casualties and conditional lane rate ratios across Black population shares; shaded bands show 95% confidence intervals"
+#| fig-width: 11
+#| fig-height: 5.2
+plot_interaction(interaction_tables$z_black, "% Black")
+```
+
+The interaction p-value of 0.141 indicates that the interaction between protected lane coverage and population of black residents is not statistically significant at conventional levels. While the conditional rate ratios show some variation across low, median, and high black population shares, the confidence intervals overlap substantially, suggesting that any differences in the lane association are not robustly supported by the data.
+
+
+# Discussion
+
+## Answering the specific question
+
+The question we sought to answer with this analysis is whether the effectiveness of protected bike lanes in reducing cyclist casualties varies across neighborhoods with different poverty levels or racial compositions. The interaction models tested whether the relationship between lane coverage and casualties is moderated by these neighborhood characteristics. It tests whether a single average lane-coverage association is an adequate summary or whether its estimated magnitude varies by neighborhood context. Evidence of moderation would indicate that a citywide coefficient obscures important differences; a nonsignificant interaction would instead indicate insufficient evidence to distinguish conditional associations in this sample.
+
+Since the analysis reveals no significant interactions, the results suggest that the association between protected lane coverage and cyclist casualties does not meaningfully differ across NTAs with varying poverty levels or black population shares. This implies that, within the limits of this study, a single citywide estimate of the lane-casualty association may be appropriate for summarizing the relationship across neighborhoods.
+
+Simply put, the poverty levels and percentage of black residents does not affect how well protected bike lanes work.
+
+## Connection to the overall question
+
+The purpose of this specific analysis is to answer the question, "Are bike lanes in more black or impoverished neighborhoods as effective as they are elsewhere?" This question is essential for evaluating the equity of protected lane investments. Combined with the other analyses, we find that many of the 'high-need, low-coverage' neighborhoods are in black and impoverished areas. Since the analysis indicates that there are *not* statistically significant differences in the efficacy of protected lanes across these neighborhoods, the real question becomes: Why aren't bike lanes being built there?
+
+Looking at the combined results of this project's analyses, it's revealed that, despite no demonstrated difference in efficacy across these underserved demographics' communities, protected lanes are not being built in neighborhoods with higher poverty or black population shares. This may suggest that other factors, such as politics, community advocacy, historical investment patterns, or any number of idiosyncratic influences may be contributing to where bike lanes are constructed. But it is clear that the city decides where to build based on factors *other* than a lack of efficacy in areas with disenfranchised populations. 
+
+This supports our final answer to our overarching question: No, New York City is not building bike lanes where they're needed most.
+
+## Limitations
+
+Just the use of a negative binomial model does not eliminate omitted-variable bias or spatial autocorrelation. Because neighborhoods are spatially connected, conventional model standard errors may be optimistic if residual spatial dependence is present (The paper, [Restricted Spatial Regression Methods: Implications for Inference](https://www.tandfonline.com/doi/full/10.1080/01621459.2020.1788949) contains some methods not used in this analysis to correct this.). Further studies accounting for this feature could be beneficial to all the analyses in this project.
+
+Other limitations that may affect interpretation: 
+
+1. Daytime population is an imperfect denominator for cyclist exposure; cycling trips or distance traveled would be more direct measures. 
+
+2. Biking prevalence may be influenced by protected infrastructure, potentially complicating adjustment. 
+
+3. Protected lanes may have been built in response to prior crash patterns, and unmeasured traffic conditions may confound observed associations. 
+
+4. Spatially correlated errors and limited sample size can affect uncertainty in the interaction estimates.
+
+::: {.callout-tip appearance="simple"}
+## Key takeaway
+
+Poverty levels and the percentage of black residents in an NTA do not significantly change the efficacy of protected bikelanes
+:::
+\n
+\n
+\n
+\n
+\n
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+Microsoft Co-Pilot  was used to generate code while completing this 
+project. No other generative AI tools were used.
+
+:::
+
+
+
+
