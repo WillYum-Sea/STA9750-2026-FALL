@@ -42,26 +42,34 @@ if (!exists("out")) out <- function(x) file.path("docs", "figures", x)
 
 **Overall question:** Is New York building protected bike lanes where they're needed most?
 
-**Specific question:** Does neighborhood poverty or racial composition modify the association between protected bike lane coverage and cyclist casualties?
+**Specific question:** Does neighborhood poverty or racial composition predict the coverage of predicted bike lanes in a neighborhood and/or modify the association between protected bike lane coverage and cyclist casualties?
 
-**Method:** Separate negative binomial interaction regressions, conditional predictions, and rate-ratio curves.
+**Method:** Quasibinomial regression, separate negative binomial interaction regressions, conditional predictions, and rate-ratio curves.
 :::
 
 # Executive Summary {.unnumbered}
 
-Protected bicycle lanes are intended to improve cyclist safety, yet the observed relationship between lane coverage and casualty counts may vary across neighborhoods. This report examines whether the association between protected bike lane coverage and cyclist casualties differs by neighborhood poverty and the percentage of residents who are black. The unit of analysis is the New York City Neighborhood Tabulation Area (NTA). The analysis performs a  negative binomial regression and extends it by adding a lane-coverage interaction with each neighborhood characteristic in a separate model.
+Protected bicycle lanes are intended to improve cyclist safety safety for everyone, but some neighborhoods may be less likely to receive the appropriate amount of protected bike lane coverage. This report examines whether whether the the amount of impoverished, Black, or Hispanic residents predict a neighborhood's protected bike lane coverage controlled for cyclist danger. Further, it tests how these demographics affect the efficacy of bike lanes in reducing casualties.
 
-The analysis evaluates two outcomes: predicted cyclist casualty counts at representative levels of each moderator, and conditional rate ratios for a ten-percentage-point increase in protected lane coverage. Both are accompanied by confidence intervals.
+'Neighborhoods' in this analysis are New York City Neighborhood Tabulation Areas (NTAs). The analysis uses a  quasibinomial model to generate rate ratios, predicting the difference expected in coverage per standard deviation of the groups of interest (i.e., impoverished, Black, and Hispanic residents), and negative binomial models that add a lane-coverage interaction with each neighborhood characteristic.
+
+The analysis evaluates two outcomes: The effect these groups have on neigherborhood bike lane coverage, and the efficacy of present bike lanes.
 
 # Introduction
 
 ## Motivation and overall question
 
-In other analyses, the data suggested that NYC has several areas, many poor and black, that have a high biker casualty rate and low coverage of protective bike lanes. The purpose of this analysis is to determine if there is a reason why the city has chosen not to build protected bike lanes in some areas where they are needed most.
+As a team, we agree that bikers in all neighborhoods deserve an equitable share of protected bike lanes. In other analyses, the data suggests that NYC has several areas, many poor and black, that have a high biker casualty rate and low coverage of protective bike lanes. The purpose of this analysis is to determine if there is a relationship between bike lane coverage and these demographics, and if there is a reason why the city has chosen not to build protected bike lanes in some areas where they are needed most.
 
-If the city believes that these areas would not benefit from protected bike lanes, even if cyclists *do* need protection in those areas, it would make sense why these areas are neglected. After all, the city has limited resources. It would make sense to put protected bike lanes not only where they know protection is needed, but where they know protected bike lanes will *work*. The analysis is designed to test whether the city does not build bike lanes in poor and black neighborhoods because they don't work, or if there is some other reason these areas don't have bike lanes. 
+If the city believes that these areas would not benefit from protected bike lanes, even if cyclists *do* need protection in those areas, it would make sense why these areas are neglected. After all, the city has limited resources. It would make sense to put protected bike lanes not only where they know protection is needed, but where they know protected bike lanes will *work*. 
 
-The specific question answered by this analysis is whether poverty or black population share *moderates* the lane-coverage association. Moderation means that the estimated proportional change in casualties associated with additional lane coverage depends on the neighborhood characteristic. This will prove whether or not these poor and black neighborhoods would benefit from additional protected bike lanes, and whether the city is justified in not building them in these areas on the basis of efficacy.
+The specific question is answered by: 
+
+1. The quasibinomial model, which will state the relationship between the target demographics and neighborhood bike lane coverage.
+
+2. The negative binomial models, which will state whether poverty or Black population share has a relationship with bike lane coverage, and whether the groups *moderate* the lane-coverage association. 
+
+Moderation means that the estimated proportional change in casualties associated with additional lane coverage depends on the neighborhood characteristic. This will prove whether or not these poor and black neighborhoods would benefit from additional protected bike lanes, and whether the city is justified in not building them in these areas on the basis of efficacy.
 
 It's essential to answer this question because, if not strictly for the optimized allocation of city funds, *why is the city not building in these areas?*
 
@@ -314,6 +322,7 @@ All code is required for this analysis because the model uses objects created in
 
 ```{r}
 #| label: Creating nta_analysis Dataset
+#| warning: false
 # =============================================================================
 # 02_analysis.R
 # Protected bike lanes, cyclist casualties, and coverage gaps across NYC
@@ -539,7 +548,7 @@ nta_d |>
   gt() |> fmt_number(columns = c(minimum, maximum), decimals = 2)
 ```
 
-We can see that population is positive for a log exposure offset, and results for other variables are plausible.
+We can see that population is positive for the log exposure offset, and results for other variables are plausible.
 
 # Exploratory Data Analysis
 
@@ -599,7 +608,7 @@ nta_d |>
   ) +
   theme_minimal(base_size = 11)
 ```
-Above, we can see that the distributions of poverty and Black population share are skewed, with a long tail toward higher values. This suggests that the median and percentiles provide a more meaningful summary of the data than the mean. The distribution of protected lane coverage is also right-skewed, indicating that most NTAs have low coverage.
+Above, we can see that the distributions of poverty and Black population share are skewed, with a long tail toward higher values. This suggests that the median and percentiles provide a more meaningful summary of the data than the mean. The distribution of protected lane coverage is also right-skewed, indicating that most NTAs have low coverage. Consequently, the analysis will be moderating at these levels, not +- 1 standard deviation from the mean.
 
 ## Correlation of neighborhood moderators
 
@@ -617,9 +626,99 @@ tibble::tibble(
 A correlation of 0.258 indicates a moderate positive relationship between poverty and Black population across NTAs. This suggests that while they are related, they are not so highly correlated as to prevent separate analysis of their interaction effects with protected lane coverage.
 
 # Statistical Analysis
-This section describes the statistical models used to analyze the relationship between protected lane coverage and cyclist casualties, while accounting for neighborhood characteristics. The section includes a baseline model for predicting casualties and explores the interaction effects of poverty and Black population share on this relationship.
+This section describes the statistical models used to analyze the relationship between protected lane coverage and cyclist casualties, while accounting for neighborhood characteristics. The section includes a baseline model for predicting coverage and explores the interaction effects of poverty and Black population share on this relationship.
 
 ## The Baseline Model
+
+The following model examines the relationship of the groups of interest on the expected bike lane coverage in an NTA.
+
+```{r}
+
+nta_d <- readRDS(derived("nta_analysis.rds"))
+
+# Need = observed weekday daytime cyclist casualties per 1,000 daytime
+# population (built in Section 1).
+# JUDGMENT NOTE: small NTAs give noisy rates. The MIN_DAYTIME_POP cut limits
+# this; raising it trades noise for fewer neighborhoods.
+#
+# HOW TO READ THIS: coverage is a share between 0 and 1, so these are
+# quasibinomial regressions (logistic regression for a proportion; "quasi"
+# lets the spread be wider than a strict binomial). exp(coefficient) is an
+# odds ratio: 1.10 means 10% higher odds of a street km being protected.
+d4 <- st_drop_geometry(nta_d) |> mutate(coverage_share = coverage_pct / 100)
+
+# 3a: the benchmark. Coverage predicted from need alone. The
+# residual (observed minus predicted coverage, in percentage points) is the
+# coverage gap; negative means less protection than need predicts.
+model3a <- glm(coverage_share ~ need, family = quasibinomial, data = d4)
+
+# 3b: the "who" model. Net of need, does coverage track poverty or race?
+model3b <- glm(coverage_share ~ need + z_poverty + z_black + z_hispanic,
+               family = quasibinomial, data = d4)
+
+# JUDGMENT NOTE: the map uses 3a, not 3b. A benchmark that includes
+# demographics would treat a poor, unprotected neighborhood as "expected"
+# and hide exactly the gap in question.
+nta_d$coverage_gap <- 100 * (d4$coverage_share - fitted(model3a))
+
+# Odds ratios with 95% CIs (Wald, using the quasibinomial dispersion).
+ratio_or <- function(model, label) {
+  est <- coef(model); se <- sqrt(diag(vcov(model))); df <- df.residual(model)
+  tibble(term = names(est), model = label, odds_ratio = exp(est),
+         ci_low = exp(est - 1.96 * se), ci_high = exp(est + 1.96 * se), p = 2 * pt(-abs(est / se), df)) |>
+    filter(term != "(Intercept)")
+}
+table2 <- bind_rows(ratio_or(model3a, "3a: need benchmark"), ratio_or(model3b, "3b: who")) |>
+  mutate(term = recode(term, need = "Casualties per 1,000 daytime pop", z_poverty = "Poverty rate (z)",
+                       z_black = "% Black (z)", z_hispanic = "% Hispanic (z)"),
+         cell = sprintf("%.2f%s (%.2f, %.2f)", odds_ratio, stars(p), ci_low, ci_high)) |>
+  select(term, model, cell) |>
+  pivot_wider(names_from = model, values_from = cell)
+
+saveRDS(list(model3a = model3a, model3b = model3b), derived("models_section4.rds"))
+saveRDS(nta_d, derived("nta_with_gap.rds"))
+write_csv(table2, out("table2_coverage_odds_ratios.csv"))
+
+table2 |>
+  dplyr::select(
+    term,
+    `3b: who`
+  ) |>
+  gt(rowname_col = "term") |>
+  tab_header(
+    title = "Quasibinomial Regression Results",
+    subtitle = "Protected bike-lane coverage odds ratios with 95% confidence intervals"
+  ) |>
+  cols_label(
+    `3b: who` = "Adjusted Odds Ratio (95% CI)"
+  ) |>
+  cols_align(
+    align = "center",
+    columns = `3b: who`
+  ) |>
+  tab_stubhead(label = "Predictor") |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_stub()
+  ) |>
+  tab_options(
+    table.font.size = px(13),
+    heading.title.font.size = px(17),
+    heading.subtitle.font.size = px(12),
+    data_row.padding = px(8),
+    table.width = pct(100)
+  ) |>
+  tab_source_note(
+    source_note = md(
+      "Values are exponentiated coefficients (odds ratios), with 95%  confidence intervals in parentheses.
+      *p* < 0.05 (\\*), *p* < 0.01 (\\*\\*), *p* < 0.001 (\\*\\*\\*)."
+    )
+  )
+```
+These results indicate that poverty has a non-significant relationship with lane coverage. However, a standard deviation more of Black or Hispanic residents predicts 42% and 31% lower odds of coverage, respectively, net of need. This suggests that, controlling for the level of cyclist casualties, neighborhoods with higher shares of Black or Hispanic residents are less likely to have protected bike lanes. The analysis will move forward to explore whether these disparities are moderated by the proportion of these demographics.
+
+
+## Interaction Models
 
 The following code details the baseline negative binomial regression model used to analyze cyclist casualties. The model includes protected lane coverage, poverty, and Black population share as predictors, along with an offset for daytime population to account for exposure. Comments are included to explain the interpretation of coefficients and the rationale for model choices.
 
@@ -675,12 +774,50 @@ table1 <- bind_rows(ratio_table(model1, "Model 1"), ratio_table(model1_sens, "Mo
 
 saveRDS(list(model1 = model1, model1_sens = model1_sens), derived("models_section2.rds"))
 write_csv(table1, out("table1_rate_ratios.csv"))
-print(table1, n = Inf)
+
+table1 |>
+  gt(rowname_col = "term") |>
+  tab_header(
+    title = "Negative Binomial Regression Results",
+    subtitle = "Cyclist casualty rate ratios with 95% confidence intervals"
+  ) |>
+  cols_label(
+    `Model 1` = "Baseline Model",
+    `Model 1 + motorist rate` = "Adjusted Model"
+  ) |>
+  cols_align(
+    align = "center",
+    columns = everything()
+  ) |>
+  tab_stubhead(label = "Predictor") |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_stub()
+  ) |>
+  tab_options(
+    table.font.size = px(13),
+    heading.title.font.size = px(17),
+    heading.subtitle.font.size = px(12),
+    data_row.padding = px(8),
+    table.width = pct(100)
+  ) |>
+  tab_source_note(
+    source_note = md(
+      "*p* < 0.05 (\\*), *p* < 0.01 (\\*\\*), *p* < 0.001 (\\*\\*\\*)."
+    )
+  ) |>
+  tab_source_note(
+    source_note = md(
+      "Both models include an offset for log daytime population. 
+      The adjusted model additionally controls for motorist casualty rate."
+    )
+  )
 
 ```
 
+Adjusting for daytime population, this model indicates that neither the Black nor Hispanic population share is significantly associated with cyclist casualty rates. However, the poverty rate shows a positive association, suggesting that NTAs with higher poverty levels may experience higher cyclist casualty rates, even after accounting for other factors.
 
-## Why a negative binomial baseline?
+## Why a negative binomial?
 
 Cyclist casualties are nonnegative integer counts. Poisson regression models such outcomes but assumes equality of conditional mean and variance. Negative binomial regression allows the conditional variance to exceed the mean, using the variance function $$\operatorname{Var}(Y_i\mid X_i)=\mu_i+\mu_i^2/\theta$$ This flexibility is relevant if casualty counts remain overdispersed after accounting for predictors.
 
@@ -703,6 +840,7 @@ tibble::tibble(
   Value = c(phi, AIC(model_pois), AIC(model1))
 ) |> gt() |> fmt_number(columns = Value, decimals = 2)
 ```
+
 
 A Pearson dispersion statistic appreciably above one suggests overdispersion, while AIC compares relative fit on the same observations. While not a formal test, a Pearson dispersion value of 15.52 and a significantly lower AIC for the negative binomial model indicates better fit than the Poisson alternative.
 
@@ -863,23 +1001,22 @@ The interaction p-value of 0.141 indicates that the interaction between protecte
 
 ## Answering the specific question
 
-The question we sought to answer with this analysis is whether the effectiveness of protected bike lanes in reducing cyclist casualties varies across neighborhoods with different poverty levels or racial compositions. The interaction models tested whether the relationship between lane coverage and casualties is moderated by these neighborhood characteristics. It tests whether a single average lane-coverage association is an adequate summary or whether its estimated magnitude varies by neighborhood context. Evidence of moderation would indicate that a citywide coefficient obscures important differences; a nonsignificant interaction would instead indicate insufficient evidence to distinguish conditional associations in this sample.
+The question we sought to answer with this analysis is whether target groups have a relationship with a neighborhood's protected bike lane coverage. Further, we examine whether the efficacy of protected bike lanes in reducing cyclist casualties varies across neighborhoods with different poverty levels or racial compositions. The interaction models tested whether the relationship between lane coverage and casualties is moderated by these neighborhood characteristics. It tests whether a single average lane-coverage association is an adequate summary or whether its estimated magnitude varies by neighborhood context. Evidence of moderation would indicate that a citywide coefficient obscures important differences; a nonsignificant interaction would instead indicate insufficient evidence to distinguish conditional associations in this sample.
 
-Since the analysis reveals no significant interactions, the results suggest that the association between protected lane coverage and cyclist casualties does not meaningfully differ across NTAs with varying poverty levels or black population shares. This implies that, within the limits of this study, a single citywide estimate of the lane-casualty association may be appropriate for summarizing the relationship across neighborhoods.
-
-Simply put, the poverty levels and percentage of black residents does not affect how well protected bike lanes work.
+The analysis reveals significant interactions between racial composition and expected bike lane coverage, but no significant interactions between racial composition and bike lane efficacy. 
 
 ## Connection to the overall question
 
-The purpose of this specific analysis is to answer the question, "Are bike lanes in more black or impoverished neighborhoods as effective as they are elsewhere?" This question is essential for evaluating the equity of protected lane investments. Combined with the other analyses, we find that many of the 'high-need, low-coverage' neighborhoods are in black and impoverished areas. Since the analysis indicates that there are *not* statistically significant differences in the efficacy of protected lanes across these neighborhoods, the real question becomes: Why aren't bike lanes being built there?
+This analysis is essential for evaluating the equity of protected lane investments. In measuring the relationship between a neighborhood's racial composition and bike lane coverage, we find that neighborhoods with higher Black and Hispanic populations are less likely to receive protected bike lanes. Since the analysis indicates that there are *not* statistically significant differences in the efficacy of protected lanes across these neighborhoods, the real question becomes: Why aren't bike lanes being built there?
 
-Looking at the combined results of this project's analyses, it's revealed that, despite no demonstrated difference in efficacy across these underserved demographics' communities, protected lanes are not being built in neighborhoods with higher poverty or black population shares. This may suggest that other factors, such as politics, community advocacy, historical investment patterns, or any number of idiosyncratic influences may be contributing to where bike lanes are constructed. But it is clear that the city decides where to build based on factors *other* than a lack of efficacy in areas with disenfranchised populations. 
+Looking at the combined results of this project's analyses, it's revealed that, despite no d
+emonstrated difference in efficacy across these underserved demographics' communities, protected lanes are not being built in neighborhoods with higher poverty or black population shares. This may suggest that other factors, such as politics, community advocacy, historical investment patterns, or any number of idiosyncratic influences may be contributing to where bike lanes are constructed. But it is clear that the city has decided to not build in neighborhoods with higher Black and Hispanic populations based on factors *other* than a lack of efficacy in these areas.
 
 This supports our final answer to our overarching question: No, New York City is not building bike lanes where they're needed most.
 
 ## Limitations
 
-Just the use of a negative binomial model does not eliminate omitted-variable bias or spatial autocorrelation. Because neighborhoods are spatially connected, conventional model standard errors may be optimistic if residual spatial dependence is present (The paper, [Restricted Spatial Regression Methods: Implications for Inference](https://www.tandfonline.com/doi/full/10.1080/01621459.2020.1788949) contains some methods not used in this analysis to correct this.). Further studies accounting for this feature could be beneficial to all the analyses in this project.
+Just the use of a negative binomial model does not eliminate omitted-variable bias or spatial autocorrelation. Because neighborhoods are spatially connected, conventional model standard errors may be optimistic if residual spatial dependence is present (The paper, [Restricted Spatial Regression Methods: Implications for Inference](https://www.tandfonline.com/doi/full/10.1080/01621459.2020.1788949) contains some methods not used in this analysis to correct for this.). Further studies accounting for this feature could be beneficial to all the analyses in this project.
 
 Other limitations that may affect interpretation: 
 
@@ -893,8 +1030,7 @@ Other limitations that may affect interpretation:
 
 ::: {.callout-tip appearance="simple"}
 ## Key takeaway
-
-Poverty levels and the percentage of black residents in an NTA do not significantly change the efficacy of protected bikelanes
+The proportion of Black and Hispanic residents in a neighborhood is significantly associated with lower odds of protected bike lane coverage, even after accounting for cyclist casualties. However, they do not significantly change the efficacy of protected bike lanes.
 :::
 \n
 \n
