@@ -17,33 +17,37 @@ website:
   repo-url: "https://WillYum-Sea.github.io/STA9750-2026-FALL/"
   
   sidebar:
-    style: "docked"
+    style: "floating"
+    background: light
+    border: true
+    alignment: left
+    collapse-level: 1
     search: false
     contents:
       - text: "Home"
         href: index.qmd
-        
+
       - text: "About"
         href: about.qmd
-        
+
       - text: "Projects"
         href: projects.qmd
-        
+
       - section: "Course Work"
         expanded: false
         contents:
           - text: "Netflix Analysis"
             href: mp01.qmd
-          
+
           - text: "Clean Transit"
             href: mp02.qmd
-            
+
           - text: "Përshëndetje NYC!"
             href: mp03.qmd
-            
+
           - text: "Project 4"
             href: mp04.qmd
-        
+
       - text: "Résumé"
         href: resume.qmd
 
